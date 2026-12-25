@@ -47,6 +47,7 @@ const ALLOWED_STATIC_FILES = new Set([
   '/styles.css',
   '/js/api-client.js',
   '/js/ui-shell.js',
+  '/js/supabase-client.js',
 ]);
 
 function setSecurityHeaders(res) {
