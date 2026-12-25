@@ -3,6 +3,12 @@
  * Zero dependencies. Used by both:
  *   - Standalone local server (backend/server.js)
  *   - Vercel serverless endpoints (api/*.js)
+ *
+ * Schema v2 terminology:
+ *   - v1 `tasks`           -> v2 `goals`         (larger outcomes)
+ *   - v1 `targets`         -> v2 `tasks`         (daily actionable activities)
+ *   - v1 `fixedTargets`    -> v2 `fixedTasks`    (recurring daily items)
+ *   - v1 `fixedTargetDone` -> v2 `fixedTaskDone`
  */
 
 const ALL_SEM_NUMS = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -40,14 +46,95 @@ function dayDiff(a, b) {
 }
 
 /**
+ * Lossless, idempotent migration from schema v1 -> v2.
+ * Guarded by `schemaVersion === 2` so v2 records are NEVER swapped twice.
+ */
+export function migratePayloadToV2(raw) {
+  const src = safeObj(raw);
+  if (src.schemaVersion === 2) {
+    return {
+      ...src,
+      schemaVersion: 2,
+      subjects: safeArr(src.subjects),
+      goals: safeArr(src.goals),
+      events: safeArr(src.events),
+      tasks: safeObj(src.tasks),
+      fixedTasks: safeObj(src.fixedTasks),
+      fixedTaskDone: safeObj(src.fixedTaskDone),
+      completedSubjects: safeArr(src.completedSubjects),
+      semesters: safeArr(src.semesters),
+      sessions: safeArr(src.sessions),
+    };
+  }
+
+  const out = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (['tasks', 'targets', 'fixedTargets', 'fixedTargetDone', 'completedSubjects', 'sessions', 'activeSession'].includes(k)) {
+      continue;
+    }
+    out[k] = v;
+  }
+
+  out.schemaVersion = 2;
+  out.subjects = safeArr(src.subjects);
+  out.events = safeArr(src.events);
+  out.semesters = safeArr(src.semesters);
+  out.goals = safeArr(src.tasks);
+  out.tasks = safeObj(src.targets);
+  out.fixedTasks = safeObj(src.fixedTargets);
+  out.fixedTaskDone = safeObj(src.fixedTargetDone);
+
+  const mapItemType = (t) => (t === 'task' ? 'goal' : t === 'target' ? 'task' : t);
+
+  out.completedSubjects = safeArr(src.completedSubjects).map((s) => {
+    if (!s || typeof s !== 'object') return s;
+    const copy = { ...s };
+    const goalsSnap = Array.isArray(s.goalsSnapshot) ? s.goalsSnapshot : safeArr(s.snapshot);
+    const tasksSnap = Array.isArray(s.tasksSnapshot) ? s.tasksSnapshot : safeArr(s.targetsSnapshot);
+    copy.goalsSnapshot = goalsSnap;
+    copy.tasksSnapshot = tasksSnap;
+    copy.totalGoals = typeof s.totalGoals === 'number' ? s.totalGoals : (typeof s.totalTasks === 'number' ? s.totalTasks : goalsSnap.length);
+    copy.doneGoals = typeof s.doneGoals === 'number' ? s.doneGoals : (typeof s.doneTasks === 'number' ? s.doneTasks : goalsSnap.filter((x) => x && x.done).length);
+    copy.totalTasks = Array.isArray(s.targetsSnapshot)
+      ? (typeof s.totalTargets === 'number' ? s.totalTargets : s.targetsSnapshot.length)
+      : (typeof s.totalTasks === 'number' ? s.totalTasks : tasksSnap.length);
+    copy.doneTasks = Array.isArray(s.targetsSnapshot)
+      ? (typeof s.doneTargets === 'number' ? s.doneTargets : s.targetsSnapshot.filter((x) => x && x.done).length)
+      : (typeof s.doneTasks === 'number' ? s.doneTasks : tasksSnap.filter((x) => x && x.done).length);
+    return copy;
+  });
+
+  out.sessions = safeArr(src.sessions).map((sess) => {
+    if (!sess || !Array.isArray(sess.targets)) return sess;
+    return {
+      ...sess,
+      targets: sess.targets.map((it) => (it && typeof it === 'object' ? { ...it, type: mapItemType(it.type) } : it)),
+    };
+  });
+
+  if (src.activeSession && typeof src.activeSession === 'object') {
+    out.activeSession = Array.isArray(src.activeSession.targets)
+      ? {
+          ...src.activeSession,
+          targets: src.activeSession.targets.map((it) => (it && typeof it === 'object' ? { ...it, type: mapItemType(it.type) } : it)),
+        }
+      : src.activeSession;
+  } else {
+    out.activeSession = null;
+  }
+
+  return out;
+}
+
+/**
  * Aggregate all meaningful study activity by YYYY-MM-DD.
  */
 export function computeDayMap(raw) {
-  const d = safeObj(raw);
+  const d = migratePayloadToV2(raw);
   const map = {};
   const ensure = (ds) => {
     if (!map[ds]) {
-      map[ds] = { secs: 0, sessions: 0, targetsDone: 0, fixedDone: 0, tasksDone: 0, bySubject: {} };
+      map[ds] = { secs: 0, sessions: 0, tasksDone: 0, fixedDone: 0, goalsDone: 0, bySubject: {} };
     }
     return map[ds];
   };
@@ -62,16 +149,16 @@ export function computeDayMap(raw) {
     cell.bySubject[sid] = (cell.bySubject[sid] || 0) + secs;
   }
 
-  const targetsBySubj = safeObj(d.targets);
-  for (const list of Object.values(targetsBySubj)) {
+  const tasksBySubj = safeObj(d.tasks);
+  for (const list of Object.values(tasksBySubj)) {
     for (const t of safeArr(list)) {
       if (!t || !t.done) continue;
       const ds = isValidDateStr(t.doneDate) ? t.doneDate : t.date;
-      if (isValidDateStr(ds)) ensure(ds).targetsDone += 1;
+      if (isValidDateStr(ds)) ensure(ds).tasksDone += 1;
     }
   }
 
-  const ftDone = safeObj(d.fixedTargetDone);
+  const ftDone = safeObj(d.fixedTaskDone);
   for (const [ds, subjMap] of Object.entries(ftDone)) {
     if (!isValidDateStr(ds)) continue;
     let cnt = 0;
@@ -83,10 +170,10 @@ export function computeDayMap(raw) {
     if (cnt > 0) ensure(ds).fixedDone += cnt;
   }
 
-  for (const task of safeArr(d.tasks)) {
-    if (!task || !task.done) continue;
-    const ds = isValidDateStr(task.doneDate) ? task.doneDate : task.date;
-    if (isValidDateStr(ds)) ensure(ds).tasksDone += 1;
+  for (const goal of safeArr(d.goals)) {
+    if (!goal || !goal.done) continue;
+    const ds = isValidDateStr(goal.doneDate) ? goal.doneDate : goal.date;
+    if (isValidDateStr(ds)) ensure(ds).goalsDone += 1;
   }
 
   return map;
@@ -94,7 +181,7 @@ export function computeDayMap(raw) {
 
 export function isDayActive(cell) {
   if (!cell) return false;
-  return cell.secs > 0 || cell.targetsDone > 0 || cell.fixedDone > 0 || cell.tasksDone > 0;
+  return cell.secs > 0 || cell.tasksDone > 0 || cell.fixedDone > 0 || cell.goalsDone > 0;
 }
 
 export function computeStreaks(dayMap, tod = todayISO()) {
@@ -122,39 +209,39 @@ export function computeStreaks(dayMap, tod = todayISO()) {
 }
 
 export function computeTodayStats(raw, tod = todayISO()) {
-  const d = safeObj(raw);
+  const d = migratePayloadToV2(raw);
   const subjects = safeArr(d.subjects);
-  const ftDoneToday = safeObj(safeObj(d.fixedTargetDone)[tod]);
-  const fixedTargets = safeObj(d.fixedTargets);
-  const targets = safeObj(d.targets);
+  const ftDoneToday = safeObj(safeObj(d.fixedTaskDone)[tod]);
+  const fixedTasks = safeObj(d.fixedTasks);
+  const tasks = safeObj(d.tasks);
 
-  let pendingTargets = 0;
+  let pendingTasks = 0;
   let doneToday = 0;
-  let totalTargetsToday = 0;
-  const overdueTargets = [];
+  let totalTasksToday = 0;
+  const overdueTasks = [];
 
   for (const s of subjects) {
     if (!s || !s.id) continue;
-    const sFt = safeArr(fixedTargets[s.id]);
+    const sFt = safeArr(fixedTasks[s.id]);
     const sFtDone = safeObj(ftDoneToday[s.id]);
     for (const ft of sFt) {
-      totalTargetsToday += 1;
+      totalTasksToday += 1;
       if (sFtDone[ft.id]) doneToday += 1;
-      else pendingTargets += 1;
+      else pendingTasks += 1;
     }
-    for (const t of safeArr(targets[s.id])) {
+    for (const t of safeArr(tasks[s.id])) {
       if (!t || !isValidDateStr(t.date)) continue;
       if (t.done) {
         const dd = isValidDateStr(t.doneDate) ? t.doneDate : t.date;
         if (dd === tod) {
           doneToday += 1;
-          totalTargetsToday += 1;
+          totalTasksToday += 1;
         }
       } else if (t.date <= tod) {
-        pendingTargets += 1;
-        totalTargetsToday += 1;
+        pendingTasks += 1;
+        totalTasksToday += 1;
         if (t.date < tod) {
-          overdueTargets.push({
+          overdueTasks.push({
             id: t.id,
             text: t.text,
             date: t.date,
@@ -166,11 +253,11 @@ export function computeTodayStats(raw, tod = todayISO()) {
     }
   }
 
-  return { pendingTargets, doneToday, totalTargetsToday, overdueTargets };
+  return { pendingTasks, doneToday, totalTasksToday, overdueTasks };
 }
 
 export function computeAnalytics(raw, range = '30', tod = todayISO()) {
-  const d = safeObj(raw);
+  const d = migratePayloadToV2(raw);
   const dayMap = computeDayMap(d);
   const streaks = computeStreaks(dayMap, tod);
   const todayStats = computeTodayStats(d, tod);
@@ -185,9 +272,9 @@ export function computeAnalytics(raw, range = '30', tod = todayISO()) {
   const totalSecs = entries.reduce((sum, [, c]) => sum + c.secs, 0);
   const totalSessions = entries.reduce((sum, [, c]) => sum + c.sessions, 0);
   const activeDays = entries.filter(([, c]) => isDayActive(c)).length;
-  const targetsDone = entries.reduce((sum, [, c]) => sum + c.targetsDone, 0);
-  const fixedDone = entries.reduce((sum, [, c]) => sum + c.fixedDone, 0);
   const tasksDone = entries.reduce((sum, [, c]) => sum + c.tasksDone, 0);
+  const fixedDone = entries.reduce((sum, [, c]) => sum + c.fixedDone, 0);
+  const goalsDone = entries.reduce((sum, [, c]) => sum + c.goalsDone, 0);
 
   const spanDays =
     normalizedRange === 'all'
@@ -198,7 +285,6 @@ export function computeAnalytics(raw, range = '30', tod = todayISO()) {
   const avgSessionSecs = totalSessions > 0 ? Math.round(totalSecs / totalSessions) : 0;
   const consistencyPct = Math.min(100, Math.round((activeDays / spanDays) * 100));
 
-  // Subject breakdown across sessions
   const subjectTotals = {};
   const subjNames = {};
   const subjColors = {};
@@ -221,7 +307,6 @@ export function computeAnalytics(raw, range = '30', tod = todayISO()) {
   }
   const bySubject = Object.values(subjectTotals).sort((a, b) => b.secs - a.secs);
 
-  // Charts series
   const dailyTrend30 = [];
   for (let i = 29; i >= 0; i--) {
     const ds = shiftDate(tod, -i);
@@ -242,9 +327,9 @@ export function computeAnalytics(raw, range = '30', tod = todayISO()) {
       todaySecs,
       avgSessionSecs,
       consistencyPct,
-      targetsDone,
-      fixedDone,
       tasksDone,
+      fixedDone,
+      goalsDone,
     },
     bySubject,
     dailyTrend30,
@@ -252,12 +337,11 @@ export function computeAnalytics(raw, range = '30', tod = todayISO()) {
 }
 
 /**
- * Server-side semester lock-in validation:
- * Any uncompleted semester (2–8) may start when none is active.
- * Once one semester is active, NO other semester may start until it is completed.
+ * Semester date-marker validation.
+ * Any semester (1–8) can be configured independently; dates are informational markers.
  */
 export function validateSemesterStart(payload) {
-  const { semesters, number, startDate, endDate } = safeObj(payload);
+  const { number, startDate, endDate } = safeObj(payload);
   const num = Number(number);
   if (!ALL_SEM_NUMS.includes(num)) {
     return { ok: false, status: 400, error: `Semester number must be one of ${ALL_SEM_NUMS.join(', ')}.` };
@@ -269,21 +353,6 @@ export function validateSemesterStart(payload) {
     return { ok: false, status: 400, error: 'End date must be YYYY-MM-DD and not before start date.' };
   }
 
-  const list = safeArr(semesters);
-  const existing = list.find((s) => Number(s.number) === num);
-  if (existing && existing.status === 'completed') {
-    return { ok: false, status: 409, error: `Semester ${num} is already completed.` };
-  }
-  const active = list.find((s) => s.status === 'active' && Number(s.number) !== num);
-  if (active) {
-    return {
-      ok: false,
-      status: 409,
-      error: `${active.label || 'Semester ' + active.number} is locked in. Complete it before starting another.`,
-      lockedBy: active.number,
-    };
-  }
-
   return {
     ok: true,
     status: 200,
@@ -293,7 +362,6 @@ export function validateSemesterStart(payload) {
       status: 'active',
       actualStartDate: startDate,
       plannedEndDate: endDate || null,
-      locked: true,
     },
   };
 }
@@ -314,7 +382,7 @@ function csvCell(v) {
 }
 
 export function buildExport(raw, format = 'json') {
-  const d = safeObj(raw);
+  const d = migratePayloadToV2(raw);
   const tod = todayISO();
   if (format === 'csv') {
     const rows = [['Date', 'Subject', 'Start time', 'Duration (min)', 'Notes']];
@@ -341,7 +409,7 @@ export function buildExport(raw, format = 'json') {
     body: JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        schemaVersion: 1,
+        schemaVersion: 2,
         data: d,
         analytics: computeAnalytics(d, 'all', tod),
       },

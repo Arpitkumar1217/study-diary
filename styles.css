@@ -3896,3 +3896,209 @@ input[type="number"]{
 .hm-cell{width:11px;height:11px;}
 .hm-cells-row,.hm-week-col,.hm-day-labels{gap:3px;}
 .hm-months-row{gap:3px;}
+
+/* ════════════════════════════════════════════════════════════
+   v6 STRUCTURAL UPGRADE — Subject-Centred Adding, Overview Tabs,
+   Discreet Corner Menu & Logbook Management Disclosures
+   ════════════════════════════════════════════════════════════ */
+
+/* Overview underline tabs: Subjects | Events */
+.ov-tabs{
+  display:flex;align-items:center;gap:var(--s5);
+  border-bottom:1px solid var(--border);
+  margin:var(--s2) 0 var(--s5);
+}
+.ov-tab-btn{
+  appearance:none;background:transparent;border:none;
+  padding:0 0 var(--s3);margin-bottom:-1px;
+  font-family:var(--font-sans);font-size:0.88rem;font-weight:500;
+  color:var(--muted);cursor:pointer;position:relative;
+  display:inline-flex;align-items:center;gap:6px;
+  transition:color 0.14s var(--ease);
+}
+.ov-tab-btn:hover{color:var(--text);}
+.ov-tab-btn.active{color:var(--text);}
+.ov-tab-btn.active::after{
+  content:'';position:absolute;left:0;right:0;bottom:0;
+  height:1.5px;background:var(--accent);
+}
+.ov-tab-count{
+  font-family:var(--font-mono);font-size:0.72rem;
+  color:var(--muted);font-variant-numeric:tabular-nums;
+}
+.ov-tab-btn.active .ov-tab-count{color:var(--accent);}
+.ov-tab-pane{display:none;}
+.ov-tab-pane.active{display:block;}
+
+/* Full-width calm Events panel inside Overview tab */
+.ov-events-wrap{
+  width:100%;
+  max-width:none;
+  display:flex;flex-direction:column;gap:var(--s4);
+}
+#events-list{display:flex;flex-direction:column;gap:var(--s2);width:100%;}
+.ov-events-head{
+  display:flex;align-items:baseline;justify-content:space-between;gap:var(--s3);
+}
+.ov-events-title{font-size:0.9rem;font-weight:600;color:var(--text);}
+.ov-events-hint{font-size:0.76rem;color:var(--muted);}
+.ov-events-completed-disc{
+  margin-top:var(--s2);
+  border-top:1px solid var(--border);
+  padding-top:var(--s3);
+}
+.ov-events-completed-disc summary{
+  list-style:none;cursor:pointer;font-size:0.78rem;font-weight:500;
+  color:var(--muted);display:inline-flex;align-items:center;gap:6px;
+  user-select:none;
+}
+.ov-events-completed-disc summary::-webkit-details-marker{display:none;}
+.ov-events-completed-disc summary:hover{color:var(--text);}
+.ov-events-completed-list{margin-top:var(--s3);display:flex;flex-direction:column;gap:6px;}
+
+/* Discreet corner action menu on subject/skill cards */
+.subj-card{overflow:visible;position:relative;}
+.subj-card-clip{overflow:hidden;border-radius:var(--radius);}
+.subj-header{position:relative;gap:8px;padding:12px var(--s3) 10px;}
+.subj-quiet-meta{
+  font-size:0.72rem;color:var(--muted);font-family:var(--font-mono);
+  font-variant-numeric:tabular-nums;white-space:nowrap;flex-shrink:0;
+}
+.subj-menu-wrap{position:relative;flex-shrink:0;display:flex;align-items:center;}
+.subj-menu-btn{
+  appearance:none;background:transparent;border:1px solid transparent;
+  width:28px;height:28px;border-radius:var(--radius-xs);
+  color:var(--muted);cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;
+  transition:background-color 0.14s var(--ease),color 0.14s var(--ease);
+}
+.subj-menu-btn:hover,.subj-menu-btn[aria-expanded="true"]{
+  background:var(--surface3);color:var(--text);
+}
+.subj-corner-menu{
+  position:absolute;top:calc(100% + 4px);right:0;z-index:80;
+  min-width:176px;padding:4px;
+  background:var(--surface);border:1px solid var(--border2);
+  border-radius:var(--radius-sm);
+  box-shadow:0 12px 28px var(--scrim-strong);
+  display:none;flex-direction:column;gap:1px;
+}
+.subj-corner-menu.open{display:flex;}
+.subj-menu-item{
+  appearance:none;background:transparent;border:none;width:100%;
+  text-align:left;padding:7px 10px;border-radius:var(--radius-xs);
+  font-family:var(--font-sans);font-size:0.8rem;font-weight:500;
+  color:var(--text-soft);cursor:pointer;
+  display:flex;align-items:center;gap:8px;
+  transition:background-color 0.12s var(--ease),color 0.12s var(--ease);
+}
+.subj-menu-item:hover{background:var(--surface3);color:var(--text);}
+.subj-menu-item.danger{color:var(--red);}
+.subj-menu-item.danger:hover{background:var(--red-subtle);color:var(--red);}
+.subj-menu-sep{height:1px;background:var(--border);margin:4px 6px;}
+
+/* Inline Goal / Task add rows inside expanded subject card */
+.add-goal-box{
+  display:flex;flex-direction:column;gap:6px;
+  padding:6px var(--s3) 8px;
+  border-top:1px solid var(--border);
+}
+.add-goal-row{display:flex;gap:6px;align-items:center;}
+.add-goal-meta{
+  display:flex;gap:6px;align-items:center;flex-wrap:wrap;
+}
+.add-goal-date{
+  background:var(--surface);border:1px solid var(--border2);
+  border-radius:var(--radius-xs);color:var(--text-soft);
+  font-family:var(--font-mono);font-size:0.72rem;
+  padding:4px 8px;min-height:28px;color-scheme:dark;
+}
+.goal-urgent-pill{
+  appearance:none;background:transparent;border:1px solid var(--border2);
+  border-radius:var(--radius-xs);color:var(--muted);
+  font-family:var(--font-sans);font-size:0.72rem;font-weight:500;
+  padding:4px 9px;min-height:28px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;
+  transition:background-color 0.12s var(--ease),border-color 0.12s var(--ease),color 0.12s var(--ease);
+}
+.goal-urgent-pill .dot{width:5px;height:5px;border-radius:50%;background:var(--border3);}
+.goal-urgent-pill.on{
+  border-color:var(--red-border);background:var(--red-subtle);color:var(--red);
+}
+.goal-urgent-pill.on .dot{background:var(--red);}
+
+/* Inline quiet empty rows & section headers */
+.subj-section-empty{
+  padding:6px var(--s3);font-size:0.76rem;color:var(--muted);
+}
+.subj-card.open .subj-tasks{padding:var(--s2);gap:var(--s2);}
+
+/* Subtle management disclosure inside Logbook -> Academics & Personal Growth */
+.lb-manage-disclosure{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  margin:var(--s4) 0 var(--s5);
+  overflow:hidden;
+}
+.lb-manage-disclosure summary{
+  list-style:none;cursor:pointer;user-select:none;
+  display:flex;align-items:center;justify-content:space-between;gap:var(--s3);
+  padding:var(--s3) var(--s5);
+  font-size:0.86rem;font-weight:500;color:var(--text-soft);
+  transition:background-color 0.14s var(--ease),color 0.14s var(--ease);
+}
+.lb-manage-disclosure summary::-webkit-details-marker{display:none;}
+.lb-manage-disclosure summary:hover{background:var(--surface2);color:var(--text);}
+.lb-manage-disclosure[open] summary{border-bottom:1px solid var(--border);color:var(--text);}
+.lb-manage-disclosure[open] .sem-selector-chev{transform:rotate(180deg);}
+.lb-manage-body{
+  padding:var(--s4) var(--s5);
+  background:var(--well);
+  display:flex;flex-direction:column;gap:var(--s4);
+}
+.lb-manage-form{
+  display:flex;flex-direction:column;gap:var(--s3);
+}
+.lb-manage-list{
+  display:flex;flex-direction:column;gap:2px;
+  border-top:1px solid var(--border);
+  padding-top:var(--s3);
+}
+.lb-manage-row{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--s3);
+  padding:6px 0;font-size:0.84rem;
+}
+.lb-manage-row-name{display:flex;align-items:center;gap:8px;min-width:0;color:var(--text);}
+.lb-manage-row-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.lb-manage-row-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;}
+.lb-manage-danger{color:var(--muted);font-size:0.76rem;}
+.lb-manage-danger:hover{color:var(--red)!important;}
+
+/* Keep Overview clean single column (no leftover semester sidebar grid!) */
+#panel-diary.panel.active{
+  display:block;
+}
+#panel-diary .diary-main{
+  display:flex!important;
+  flex-direction:column;
+  gap:var(--s4);
+  max-width:none;
+}
+.diary-side{display:none!important;}
+.ov-tabs{width:100%;}
+.ov-tab-pane{width:100%;}
+.ov-tab-pane .section-container + .section-container{margin-top:var(--s6);}
+body{overflow-x:clip;}
+
+/* Clean mobile tab behavior */
+@media(max-width:768px){
+  .ov-tabs{gap:var(--s4);margin:var(--s2) 0 var(--s4);}
+  #subjects-area,#skills-area{column-count:1!important;}
+  .subj-corner-menu{min-width:168px;}
+}
+
+/* Subject-centered focus badge colors */
+.sess-item-badge.goal{background:var(--accent-wash);color:var(--accent);}
+.sess-item-badge.task{background:var(--surface3);color:var(--text-soft);}
+

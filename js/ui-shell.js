@@ -181,22 +181,18 @@
   };
   document.addEventListener('click', e => {
     if (!e.target.closest('.topnav-actions')) window.closeTopPopovers();
+    if (!e.target.closest('.subj-menu-wrap')) {
+      document.querySelectorAll('.subj-corner-menu.open').forEach(m => m.classList.remove('open'));
+      document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+    }
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       window.closeTopPopovers();
-      const sb = document.getElementById('sidebar');
-      if (sb && sb.classList.contains('open') && typeof window.toggleSidebar === 'function') window.toggleSidebar();
+      document.querySelectorAll('.subj-corner-menu.open').forEach(m => m.classList.remove('open'));
+      document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+      const evModal = document.getElementById('subj-event-modal');
+      if (evModal && evModal.style.display === 'flex') evModal.style.display = 'none';
     }
   });
 })();
-
-window.switchAddDrawerTab = function(which){
-  const isEntry = which !== 'subject';
-  document.getElementById('add-pane-entry')?.classList.toggle('active', isEntry);
-  document.getElementById('add-pane-subject')?.classList.toggle('active', !isEntry);
-  const t1 = document.getElementById('add-tab-entry');
-  const t2 = document.getElementById('add-tab-subject');
-  if(t1){ t1.classList.toggle('active', isEntry); t1.setAttribute('aria-selected', isEntry ? 'true' : 'false'); }
-  if(t2){ t2.classList.toggle('active', !isEntry); t2.setAttribute('aria-selected', !isEntry ? 'true' : 'false'); }
-};

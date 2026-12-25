@@ -4,7 +4,7 @@
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>Study Diary</title>
-<meta name="description" content="Personal study diary for daily targets, timed focus sessions, semester tracking, and calendar records across phone and browser."/>
+<meta name="description" content="Personal study diary for goals, daily tasks, focus sessions, and calendar records across phone and browser."/>
 <link rel="manifest" href="./manifest.webmanifest"/>
 <meta name="theme-color" content="#0e1318"/>
 <meta name="mobile-web-app-capable" content="yes"/>
@@ -36,7 +36,8 @@ window.StudyDiarySupabase = { client: supabase, url: SUPABASE_URL };
 
 // ── GLOBALS ────────────────────────────────────────────────────
 const COLORS = ['#4ecdc4','#52c98e','#74a9e8','#f07c88','#9e8be0','#e2b053','#5b9bd5','#d18cb8'];
-let urgentOn=false, selectedColor=COLORS[0], calYear, calMonth, entryType='task', hmYear, sidebarOpen=false;
+let urgentOn=false, selectedColor=COLORS[0], calYear, calMonth, entryType='goal', hmYear, sidebarOpen=false;
+let overviewTab='subjects', goalUrgentMap={}, shownFixedSubjs=new Set(), lbAcadColor=COLORS[0], lbSkillColor=COLORS[0];
 let currentUser = null;
 let realtimeChannel = null;
 let localData = null; // in-memory mirror of Supabase Postgres row
@@ -66,11 +67,96 @@ function esc(str){ return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 
 // ── SUPABASE POSTGRES SYNC ────────────────────────────────────
 function emptyData(){
-  return {subjects:[],tasks:[],events:[],targets:{},fixedTargets:{},fixedTargetDone:{},lastCarryDate:null,completedSubjects:[],semesters:[],sessions:[],
+  return {
+    schemaVersion:2,
+    subjects:[],
+    goals:[],
+    events:[],
+    tasks:{},
+    fixedTasks:{},
+    fixedTaskDone:{},
+    lastCarryDate:null,
+    completedSubjects:[],
+    semesters:[],
+    sessions:[],
     activeSession:null,
     execTasks:[],execLogs:[],execDays:{},execSettings:{hardMode:false,focusMode:false,activeTaskId:null}
   };
 }
+
+// Lossless, idempotent schema v1 -> v2 migration.
+// Guarded strictly by schemaVersion === 2 so migrated records are NEVER swapped twice.
+//   v1 tasks           -> v2 goals         (larger outcomes)
+//   v1 targets         -> v2 tasks         (specific daily actionable items)
+//   v1 fixedTargets    -> v2 fixedTasks    (recurring daily tasks)
+//   v1 fixedTargetDone -> v2 fixedTaskDone
+function migratePayloadToV2(raw){
+  if(!raw || typeof raw !== 'object') return { data: emptyData(), migrated: false };
+  if(raw.schemaVersion === 2){
+    return {
+      data: {
+        ...emptyData(),
+        ...raw,
+        schemaVersion: 2,
+        subjects: Array.isArray(raw.subjects) ? raw.subjects : [],
+        goals: Array.isArray(raw.goals) ? raw.goals : [],
+        events: Array.isArray(raw.events) ? raw.events : [],
+        tasks: (raw.tasks && typeof raw.tasks === 'object' && !Array.isArray(raw.tasks)) ? raw.tasks : {},
+        fixedTasks: (raw.fixedTasks && typeof raw.fixedTasks === 'object' && !Array.isArray(raw.fixedTasks)) ? raw.fixedTasks : {},
+        fixedTaskDone: (raw.fixedTaskDone && typeof raw.fixedTaskDone === 'object' && !Array.isArray(raw.fixedTaskDone)) ? raw.fixedTaskDone : {},
+        completedSubjects: Array.isArray(raw.completedSubjects) ? raw.completedSubjects : [],
+        semesters: Array.isArray(raw.semesters) ? raw.semesters : [],
+        sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+      },
+      migrated: false
+    };
+  }
+  const out = emptyData();
+  for(const [k,v] of Object.entries(raw)){
+    if(['tasks','targets','fixedTargets','fixedTargetDone','completedSubjects','sessions','activeSession'].includes(k)) continue;
+    out[k] = v;
+  }
+  out.schemaVersion = 2;
+  out.subjects = Array.isArray(raw.subjects) ? raw.subjects : [];
+  out.events = Array.isArray(raw.events) ? raw.events : [];
+  out.semesters = Array.isArray(raw.semesters) ? raw.semesters : [];
+  out.goals = Array.isArray(raw.tasks) ? raw.tasks : [];
+  out.tasks = (raw.targets && typeof raw.targets === 'object' && !Array.isArray(raw.targets)) ? raw.targets : {};
+  out.fixedTasks = (raw.fixedTargets && typeof raw.fixedTargets === 'object' && !Array.isArray(raw.fixedTargets)) ? raw.fixedTargets : {};
+  out.fixedTaskDone = (raw.fixedTargetDone && typeof raw.fixedTargetDone === 'object' && !Array.isArray(raw.fixedTargetDone)) ? raw.fixedTargetDone : {};
+  const mapItemType = (t) => t === 'task' ? 'goal' : (t === 'target' ? 'task' : t);
+  out.completedSubjects = (Array.isArray(raw.completedSubjects) ? raw.completedSubjects : []).map(s => {
+    if(!s || typeof s !== 'object') return s;
+    const goalsSnap = Array.isArray(s.goalsSnapshot) ? s.goalsSnapshot : (Array.isArray(s.snapshot) ? s.snapshot : []);
+    const tasksSnap = Array.isArray(s.tasksSnapshot) ? s.tasksSnapshot : (Array.isArray(s.targetsSnapshot) ? s.targetsSnapshot : []);
+    return {
+      ...s,
+      goalsSnapshot: goalsSnap,
+      tasksSnapshot: tasksSnap,
+      totalGoals: typeof s.totalGoals === 'number' ? s.totalGoals : (typeof s.totalTasks === 'number' ? s.totalTasks : goalsSnap.length),
+      doneGoals: typeof s.doneGoals === 'number' ? s.doneGoals : (typeof s.doneTasks === 'number' ? s.doneTasks : goalsSnap.filter(x=>x&&x.done).length),
+      totalTasks: Array.isArray(s.targetsSnapshot)
+        ? (typeof s.totalTargets === 'number' ? s.totalTargets : s.targetsSnapshot.length)
+        : (typeof s.totalTasks === 'number' ? s.totalTasks : tasksSnap.length),
+      doneTasks: Array.isArray(s.targetsSnapshot)
+        ? (typeof s.doneTargets === 'number' ? s.doneTargets : s.targetsSnapshot.filter(x=>x&&x.done).length)
+        : (typeof s.doneTasks === 'number' ? s.doneTasks : tasksSnap.filter(x=>x&&x.done).length),
+    };
+  });
+  out.sessions = (Array.isArray(raw.sessions) ? raw.sessions : []).map(sess => {
+    if(!sess || !Array.isArray(sess.targets)) return sess;
+    return { ...sess, targets: sess.targets.map(it => it && typeof it === 'object' ? { ...it, type: mapItemType(it.type) } : it) };
+  });
+  if(raw.activeSession && typeof raw.activeSession === 'object'){
+    out.activeSession = Array.isArray(raw.activeSession.targets)
+      ? { ...raw.activeSession, targets: raw.activeSession.targets.map(it => it && typeof it === 'object' ? { ...it, type: mapItemType(it.type) } : it) }
+      : raw.activeSession;
+  } else {
+    out.activeSession = null;
+  }
+  return { data: out, migrated: true };
+}
+window.migratePayloadToV2 = migratePayloadToV2;
 
 let _saveQueue = null;
 async function saveToCloud(data){
@@ -101,7 +187,9 @@ async function loadFromCloud(uid){
       .maybeSingle();
     if(error) throw error;
     if(data && data.payload && typeof data.payload === 'object'){
-      localData = { ...emptyData(), ...data.payload };
+      const _res = migratePayloadToV2(data.payload);
+      localData = _res.data;
+      if(_res.migrated) await saveToCloud(localData);
     } else {
       localData = emptyData();
       await saveToCloud(localData);
@@ -138,7 +226,7 @@ async function subscribeCloud(uid){
         if(_pendingSave) return;
         const next = payload && payload.new && payload.new.payload;
         if(next && typeof next === 'object'){
-          localData = { ...emptyData(), ...next };
+          localData = migratePayloadToV2(next).data;
           runCarryForward();
           renderAll();
         }
@@ -544,7 +632,7 @@ function getTargetStatsForDay(ds){
   const d = load();
   let total = 0, done = 0, undone = [];
   d.subjects.forEach(s => {
-    (d.targets[s.id]||[]).filter(t => t.done ? (t.doneDate||t.date)===ds : t.date<=ds).forEach(t => {
+    (d.tasks[s.id]||[]).filter(t => t.done ? (t.doneDate||t.date)===ds : t.date<=ds).forEach(t => {
       total++;
       if(t.done) done++;
       else undone.push({ subj: s.name, text: t.text });
@@ -564,7 +652,7 @@ async function fireTodayEventsNotif(){
     const du = daysUntil(e.date);
     return du !== null && du >= 0 && du <= 7;
   });
-  const overdue = (d.tasks||[]).filter(t => !t.done && t.date && t.date < tod);
+  const overdue = (d.goals||[]).filter(t => !t.done && t.date && t.date < tod);
 
   // Individual event countdown alerts
   upcoming.forEach(e => {
@@ -601,7 +689,7 @@ async function fireTodayEventsNotif(){
   }
   if(overdue.length){
     if(lines.length) lines.push('');
-    lines.push(`△ Overdue Tasks — ${overdue.length} still unresolved`);
+    lines.push(`△ Overdue Goals — ${overdue.length} still unresolved`);
     overdue.forEach(t => {
       const age = daysBetween(t.date, tod);
       lines.push(`  › ${t.text}  (overdue by ${age} day${age!==1?'s':''})`);
@@ -621,8 +709,8 @@ async function fireTodayTargetsNotif(){
   const { total, done, undone, pct } = getTargetStatsForDay(today());
 
   if(total === 0){
-    swNotify("△ Study Diary — No Targets Set Today", {
-      body: `You have not added a single new study target for today.\n\nThis is a pattern you need to break. Your fixed routine exists, but real growth comes from intentional, specific targets you set each day. Open the app, pick one subject, and commit to at least one goal — no matter how small.\n\nYou will regret another empty day.`,
+    swNotify("△ Study Diary — No Tasks Set Today", {
+      body: `You have not added a single new study task for today.\n\nThis is a pattern you need to break. Your fixed routine exists, but real growth comes from intentional, specific targets you set each day. Open the app, pick one subject, and commit to at least one goal — no matter how small.\n\nYou will regret another empty day.`,
       tag: '2am-today',
       requireInteraction: true
     });
@@ -632,7 +720,7 @@ async function fireTodayTargetsNotif(){
   if(pct < 0.6){
     const missed = total - done;
     swNotify(`· Study Diary — Only ${Math.round(pct*100)}% Done Today`, {
-      body: `Today's targets: ${done} completed out of ${total} (${missed} left behind).\n\nYou set these goals knowing what you needed to do — and then walked away from ${missed} of them. That's a decision you'll carry into tomorrow.\n\nIf something blocked you, note it and adjust. If nothing did, then only you can answer why. Make tomorrow different.`,
+      body: `Today's tasks: ${done} completed out of ${total} (${missed} left behind).\n\nYou set these goals knowing what you needed to do — and then walked away from ${missed} of them. That's a decision you'll carry into tomorrow.\n\nIf something blocked you, note it and adjust. If nothing did, then only you can answer why. Make tomorrow different.`,
       tag: '2am-today',
       requireInteraction: true
     });
@@ -640,8 +728,8 @@ async function fireTodayTargetsNotif(){
   }
 
   if(undone.length === 0){
-    swNotify(`✓ Study Diary — All ${total} Targets Done`, {
-      body: `${done}/${total} targets completed today — 100%.\n\nThat's exactly what you set out to do. A full day of follow-through is something worth acknowledging. Rest well — you've earned it. Keep this momentum going tomorrow.`,
+    swNotify(`✓ Study Diary — All ${total} Tasks Done`, {
+      body: `${done}/${total} tasks completed today — 100%.\n\nThat's exactly what you set out to do. A full day of follow-through is something worth acknowledging. Rest well — you've earned it. Keep this momentum going tomorrow.`,
       tag: '2am-today',
       requireInteraction: false
     });
@@ -649,7 +737,7 @@ async function fireTodayTargetsNotif(){
   }
 
   const pctStr = Math.round(pct*100);
-  let body = `Progress: ${done}/${total} targets done today (${pctStr}%) — good effort, but not finished yet.\n\nStill pending:\n`;
+  let body = `Progress: ${done}/${total} tasks done today (${pctStr}%) — good effort, but not finished yet.\n\nStill pending:\n`;
   undone.forEach(t => { body += `  › [${t.subj}] ${t.text}\n`; });
   body += `\nThese carry forward to tomorrow. Try to close them out before adding new ones.`;
 
@@ -669,8 +757,8 @@ async function firePastTargetsNotif(ds){
   const agoStr = daysAgo === 1 ? 'yesterday' : `${daysAgo} days ago`;
 
   if(total === 0){
-    swNotify(`△ Study Diary — ${label}: No Targets`, {
-      body: `You set no individual study targets on ${label} (${agoStr}).\n\nAnother day passed without intentional goals. Your fixed targets may be running, but that's the floor — not the ceiling. Each day without a personal target is a missed opportunity to grow.`,
+    swNotify(`△ Study Diary — ${label}: No Tasks`, {
+      body: `You set no individual study tasks on ${label} (${agoStr}).\n\nAnother day passed without intentional goals. Your fixed daily tasks may be running, but that's the floor — not the ceiling. Each day without a personal target is a missed opportunity to grow.`,
       tag: '2am-past-'+ds,
       requireInteraction: false
     });
@@ -680,7 +768,7 @@ async function firePastTargetsNotif(ds){
   if(pct < 0.6){
     const missed = total - done;
     swNotify(`· Study Diary — ${label}: ${Math.round(pct*100)}% Completed`, {
-      body: `On ${label} (${agoStr}), you completed ${done} out of ${total} targets — leaving ${missed} unfinished.\n\nThese unfinished items likely carried forward. Each time they roll over, they weigh on your workload and your confidence. Look at them today and decide: complete them or close them deliberately.`,
+      body: `On ${label} (${agoStr}), you completed ${done} out of ${total} tasks — leaving ${missed} unfinished.\n\nThese unfinished items likely carried forward. Each time they roll over, they weigh on your workload and your confidence. Look at them today and decide: complete them or close them deliberately.`,
       tag: '2am-past-'+ds,
       requireInteraction: false
     });
@@ -689,7 +777,7 @@ async function firePastTargetsNotif(ds){
 
   if(undone.length === 0){
     swNotify(`✓ Study Diary — ${label}: Full Completion`, {
-      body: `On ${label} (${agoStr}), you completed all ${total} of your targets.\n\nThat was a solid day. Even if you weren't aware of it then, that consistency is what builds long-term momentum.`,
+      body: `On ${label} (${agoStr}), you completed all ${total} of your tasks.\n\nThat was a solid day. Even if you weren't aware of it then, that consistency is what builds long-term momentum.`,
       tag: '2am-past-'+ds,
       requireInteraction: false
     });
@@ -716,7 +804,7 @@ async function firePastEventsNotif(ds){
   // Events that fell on this exact past day (were due that day)
   const eventsThatDay = (d.events||[]).filter(e => e.date === ds);
   // Tasks that were overdue as of that day
-  const overdueOnDay = (d.tasks||[]).filter(t => !t.done && t.date && t.date <= ds && t.date < tod);
+  const overdueOnDay = (d.goals||[]).filter(t => !t.done && t.date && t.date <= ds && t.date < tod);
 
   if(!eventsThatDay.length && !overdueOnDay.length) return;
 
@@ -734,7 +822,7 @@ async function firePastEventsNotif(ds){
   }
   if(overdueOnDay.length){
     if(lines.length) lines.push('');
-    lines.push(`△ Tasks still overdue (as of ${label}):`);
+    lines.push(`△ Goals still overdue (as of ${label}):`);
     overdueOnDay.slice(0, 5).forEach(t => {
       const age = daysBetween(t.date, tod);
       lines.push(`  › ${t.text}  (${age} days overdue)`);
@@ -763,15 +851,14 @@ function runCarryForward(){
   // so stale copies from Supabase disappear immediately.
   let cleaned = false;
   d.subjects.forEach(s=>{
-    const before = (d.targets[s.id]||[]).length;
-    // Remove: (1) explicit carried copies, (2) targets with originId
-    // that aren't the original (have a carriedFrom pointer)
-    d.targets[s.id] = (d.targets[s.id]||[]).filter(t => {
-      if(t.carried === true) return false;  // explicit copy — remove
-      if(t.carriedFrom)      return false;  // has a source — it's a copy
-      return true;                          // original — keep
+    d.tasks[s.id] = d.tasks[s.id] || [];
+    const before = d.tasks[s.id].length;
+    d.tasks[s.id] = d.tasks[s.id].filter(t => {
+      if(t.carried === true) return false;
+      if(t.carriedFrom)      return false;
+      return true;
     });
-    if(d.targets[s.id].length < before) cleaned = true;
+    if(d.tasks[s.id].length < before) cleaned = true;
   });
 
   d.lastCarryDate = tod;
@@ -779,63 +866,86 @@ function runCarryForward(){
 }
 
 // ── SUBJECTS ─────────────────────────────────────────────────
-window.addSubject = function(){
-  const name=document.getElementById('subj-name').value.trim();
-  if(!name){flash('subj-name');return;}
-  const d=load();
-  const ftText=document.getElementById('subj-ftarget').value.trim();
-  const isSkill = document.getElementById('subj-type-skill')?.classList.contains('sel-type');
+window.selectLbColor = function(type, idx){
+  if(type==='skill') lbSkillColor = COLORS[idx];
+  else lbAcadColor = COLORS[idx];
+  const wrap = document.getElementById(type==='skill'?'lb-skill-swatches':'lb-acad-swatches');
+  if(wrap){
+    wrap.querySelectorAll('.swatch').forEach((el,i)=>el.classList.toggle('sel', i===idx));
+  }
+};
+
+window.addSubjectFromLogbook = function(type){
+  const isSkill = type === 'skill';
+  const inputId = isSkill ? 'lb-new-skill-name' : 'lb-new-acad-name';
+  const el = document.getElementById(inputId);
+  const name = (el ? el.value : '').trim();
+  if(!name){ flash(inputId); return; }
+  const d = load();
   const activeSem = (d.semesters||[]).find(s=>s.status==='active');
-  const s={id:genId(),name,color:selectedColor,createdDate:today(),
-    type: isSkill?'skill':'academic',
-    semesterId: isSkill?null:(activeSem?activeSem.id:null)
+  const s = {
+    id: genId(),
+    name,
+    color: isSkill ? lbSkillColor : lbAcadColor,
+    createdDate: today(),
+    type: isSkill ? 'skill' : 'academic',
+    semesterId: isSkill ? null : (activeSem ? activeSem.id : null),
   };
   d.subjects.push(s);
-  d.fixedTargets[s.id]=[];
-  d.targets[s.id]=[];
-  if(ftText) d.fixedTargets[s.id].push({id:genId(),text:ftText});
+  d.fixedTasks[s.id] = [];
+  d.tasks[s.id] = [];
   save(d);
-  document.getElementById('subj-name').value='';
-  document.getElementById('subj-ftarget').value='';
+  showToast((isSkill ? 'Skill' : 'Subject') + ' added', 'success');
 };
+
+window.addSubject = function(){
+  window.addSubjectFromLogbook('academic');
+};
+
 window.deleteSubject = function(id){
-  if(!confirm('Remove subject and all its data?'))return;
-  const d=load();
-  d.subjects=d.subjects.filter(s=>s.id!==id);
-  d.tasks=d.tasks.filter(t=>t.subjectId!==id);
-  d.events=(d.events||[]).filter(e=>e.subjectId!==id);
-  delete d.targets[id]; delete d.fixedTargets[id];
+  const d = load();
+  const subj = d.subjects.find(s=>s.id===id);
+  const label = subj?.type==='skill' ? 'skill' : 'subject';
+  if(!confirm(`Remove this ${label} and all its goals, tasks, and events?`))return;
+  d.subjects = d.subjects.filter(s=>s.id!==id);
+  d.goals = d.goals.filter(g=>g.subjectId!==id);
+  d.events = (d.events||[]).filter(e=>e.subjectId!==id);
+  delete d.tasks[id]; delete d.fixedTasks[id];
+  shownFixedSubjs.delete(id);
   save(d);
+  showToast((label==='skill'?'Skill':'Subject')+' removed','info');
 };
 
 window.completeSubject = function(id){
-  if(!confirm('Mark this subject as fully completed? It will be moved to the logbook.')) return;
   const d = load();
   const s = d.subjects.find(s => s.id === id);
   if(!s) return;
+  const isSkill = s.type === 'skill';
+  if(!confirm(`Mark "${s.name}" as completed? It will be archived in the Logbook.`)) return;
   d.completedSubjects = d.completedSubjects || [];
-  const allTasks = d.tasks.filter(t => t.subjectId === id);
-  const allTargets = Object.values(d.targets[id] || []);
+  const allGoals = (d.goals||[]).filter(g => g.subjectId === id);
+  const allTasks = Object.values(d.tasks[id] || []);
   const allEvents = (d.events||[]).filter(e => e.subjectId === id);
   d.completedSubjects.push({
     ...s,
     completedDate: today(),
-    totalTasks: allTasks.length,
-    doneTasks: allTasks.filter(t => t.done).length,
-    snapshot: allTasks.map(t=>({text:t.text,done:t.done,date:t.date||null})),
+    totalGoals: allGoals.length,
+    doneGoals: allGoals.filter(g => g.done).length,
+    goalsSnapshot: allGoals.map(g=>({text:g.text,done:g.done,date:g.date||null})),
     eventsSnapshot: allEvents.map(e=>({text:e.text,done:e.done,date:e.date||null})),
-    targetsSnapshot: allTargets.filter(t=>!t.carried).map(t=>({text:t.text,done:t.done,date:t.date||null})),
+    tasksSnapshot: allTasks.filter(t=>!t.carried).map(t=>({text:t.text,done:t.done,date:t.date||null})),
     totalEvents: allEvents.length,
     doneEvents: allEvents.filter(e=>e.done).length,
-    totalTargets: allTargets.filter(t=>!t.carried).length,
-    doneTargets: allTargets.filter(t=>t.done&&!t.carried).length
+    totalTasks: allTasks.filter(t=>!t.carried).length,
+    doneTasks: allTasks.filter(t=>t.done&&!t.carried).length,
   });
-  d.subjects = d.subjects.filter(s => s.id !== id);
-  d.tasks = d.tasks.filter(t => t.subjectId !== id);
+  d.subjects = d.subjects.filter(x => x.id !== id);
+  d.goals = (d.goals||[]).filter(g => g.subjectId !== id);
   d.events = (d.events||[]).filter(e => e.subjectId !== id);
-  delete d.targets[id]; delete d.fixedTargets[id];
+  delete d.tasks[id]; delete d.fixedTasks[id];
+  shownFixedSubjs.delete(id);
   save(d);
-  showToast('✓ Course marked complete — added to logbook!','success');
+  showToast((isSkill?'Skill':'Course')+' archived to Logbook','success');
 };
 
 // ── DATA MIGRATION & SEMESTER LIFECYCLE MANAGEMENT ───────────
@@ -1175,7 +1285,9 @@ window.startFreshRecordCycle = function(){
     showToast('Record cycle set from '+fmtDate(active.actualStartDate),'success');
     if(typeof renderRecordsPage === 'function') renderRecordsPage();
   } else {
-    openConfigureSemesterModal();
+    switchTab('logbook'); setNavActive('logbook'); setMobNavActive('logbook');
+    logbookView='academics'; renderLogbook();
+    showToast('Set semester dates in Logbook → Academics','info');
   }
 };
 
@@ -1191,112 +1303,138 @@ window.addSemester = window.startSemester;
 // Legacy compat: keep endSemester as manual complete
 window.endSemester = function(semId){ window.completeSemester(semId); };
 
-// ── FIXED TARGETS ─────────────────────────────────────────────
+// ── FIXED DAILY TASKS (formerly fixedTargets) ─────────────────
 window.addFixedTarget = function(subjId){
   const el=document.getElementById('new-ft-'+subjId); if(!el)return;
   const text=el.value.trim(); if(!text)return;
   el.value='';
   const d=load();
-  d.fixedTargets[subjId]=d.fixedTargets[subjId]||[];
-  d.fixedTargets[subjId].push({id:genId(),text});
+  d.fixedTasks[subjId]=d.fixedTasks[subjId]||[];
+  d.fixedTasks[subjId].push({id:genId(),text});
+  shownFixedSubjs.add(subjId);
   save(d);
   setTimeout(()=>{ const newEl=document.getElementById('new-ft-'+subjId); if(newEl) newEl.focus(); }, 0);
 };
 window.deleteFixedTarget = function(subjId,ftId){
-  if(!confirm('Delete this fixed target?'))return;
+  if(!confirm('Delete this fixed daily task?'))return;
   const d=load();
-  d.fixedTargets[subjId]=(d.fixedTargets[subjId]||[]).filter(x=>x.id!==ftId);
+  d.fixedTasks[subjId]=(d.fixedTasks[subjId]||[]).filter(x=>x.id!==ftId);
   save(d);
 };
 window.toggleFixedTarget = function(subjId,ftId){
   const d=load(); const tod=today();
-  d.fixedTargetDone=d.fixedTargetDone||{};
-  d.fixedTargetDone[tod]=d.fixedTargetDone[tod]||{};
-  d.fixedTargetDone[tod][subjId]=d.fixedTargetDone[tod][subjId]||{};
-  d.fixedTargetDone[tod][subjId][ftId]=!d.fixedTargetDone[tod][subjId][ftId];
+  d.fixedTaskDone=d.fixedTaskDone||{};
+  d.fixedTaskDone[tod]=d.fixedTaskDone[tod]||{};
+  d.fixedTaskDone[tod][subjId]=d.fixedTaskDone[tod][subjId]||{};
+  d.fixedTaskDone[tod][subjId][ftId]=!d.fixedTaskDone[tod][subjId][ftId];
   save(d);
 };
 function isFTDone(subjId,ftId){
   const d=load(); const tod=today();
-  return !!(d.fixedTargetDone&&d.fixedTargetDone[tod]&&d.fixedTargetDone[tod][subjId]&&d.fixedTargetDone[tod][subjId][ftId]);
+  return !!(d.fixedTaskDone&&d.fixedTaskDone[tod]&&d.fixedTaskDone[tod][subjId]&&d.fixedTaskDone[tod][subjId][ftId]);
 }
 
-// ── DAILY TARGETS ─────────────────────────────────────────────
+// ── DAILY TASKS (formerly targets — specific actionable items) ─
 window.addTarget = function(subjId){
-  const el=document.getElementById('new-target-'+subjId); if(!el)return;
+  const el=document.getElementById('new-task-'+subjId); if(!el)return;
   const text=el.value.trim(); if(!text)return;
   el.value='';
   const d=load();
-  d.targets[subjId]=d.targets[subjId]||[];
-  d.targets[subjId].push({id:genId(),text,date:today(),done:false,carried:false});
+  d.tasks[subjId]=d.tasks[subjId]||[];
+  d.tasks[subjId].push({id:genId(),text,date:today(),done:false,carried:false});
   save(d);
-  // Restore focus to the input after render
-  setTimeout(()=>{ const newEl=document.getElementById('new-target-'+subjId); if(newEl) newEl.focus(); }, 0);
+  setTimeout(()=>{ const newEl=document.getElementById('new-task-'+subjId); if(newEl) newEl.focus(); }, 0);
 };
 window.toggleTarget = function(subjId,tId){
   const d=load();
-  const t=(d.targets[subjId]||[]).find(x=>x.id===tId);
+  const t=(d.tasks[subjId]||[]).find(x=>x.id===tId);
   if(!t)return; t.done=!t.done; t.doneDate=t.done?today():null; save(d);
   if(t.done){
-    showUndoToast('Target marked done.', ()=>{
-      const d2=load(); const t2=(d2.targets[subjId]||[]).find(x=>x.id===tId); if(!t2)return;
+    showUndoToast('Task marked done.', ()=>{
+      const d2=load(); const t2=(d2.tasks[subjId]||[]).find(x=>x.id===tId); if(!t2)return;
       t2.done=false; t2.doneDate=null; save(d2);
     });
   }
 };
 window.deleteTarget = function(subjId,tId){
   const d=load();
-  d.targets[subjId]=(d.targets[subjId]||[]).filter(x=>x.id!==tId);
+  d.tasks[subjId]=(d.tasks[subjId]||[]).filter(x=>x.id!==tId);
   save(d);
 };
 
-// ── TASKS & EVENTS ────────────────────────────────────────────
-window.setEntryType = function(type){
-  entryType=type;
-  document.getElementById('type-task-btn').className='type-btn'+(type==='task'?' sel-task':'');
-  document.getElementById('type-event-btn').className='type-btn'+(type==='event'?' sel-event':'');
-  document.getElementById('entry-label').textContent=type==='task'?'What needs to be done?':'Event name';
-  document.getElementById('date-label').textContent=type==='task'?'Date (optional)':'Event Date';
-  document.getElementById('urgent-wrap').style.display=type==='task'?'flex':'none';
+// ── GOALS (formerly tasks) & SUBJECT-SCOPED EVENTS ────────────
+window.toggleGoalUrgent = function(subjId){
+  goalUrgentMap[subjId] = !goalUrgentMap[subjId];
+  const btn = document.getElementById('goal-urgent-'+subjId);
+  if(btn) btn.classList.toggle('on', !!goalUrgentMap[subjId]);
 };
-window.addEntry = function(){
-  const subjId=document.getElementById('task-subj').value;
-  const text=document.getElementById('task-text').value.trim();
-  if(!subjId||!text){flash(subjId?'task-text':'task-subj');return;}
-  const date=document.getElementById('task-date').value;
-  const d=load();
-  if(entryType==='event'){
-    d.events=d.events||[];
-    d.events.push({id:genId(),subjectId:subjId,text,date,done:false,createdAt:Date.now()});
-  } else {
-    d.tasks.push({id:genId(),subjectId:subjId,text,date,urgent:urgentOn,done:false,doneDate:null,createdAt:Date.now()});
-  }
+window.addGoal = function(subjId){
+  const el = document.getElementById('new-goal-'+subjId); if(!el) return;
+  const text = el.value.trim(); if(!text){ flash('new-goal-'+subjId); return; }
+  const dateEl = document.getElementById('new-goal-date-'+subjId);
+  const date = dateEl ? dateEl.value : '';
+  const urgent = !!goalUrgentMap[subjId];
+  const d = load();
+  d.goals = d.goals || [];
+  d.goals.push({id:genId(),subjectId:subjId,text,date,urgent,done:false,doneDate:null,createdAt:Date.now()});
+  goalUrgentMap[subjId] = false;
   save(d);
-  document.getElementById('task-text').value='';
-  document.getElementById('task-date').value='';
-  urgentOn=false; updateUrgentBtn();
-  checkEventNotifications();
+  setTimeout(()=>{ const ne = document.getElementById('new-goal-'+subjId); if(ne) ne.focus(); }, 0);
 };
 window.toggleTask = function(id){
   const d=load();
-  const t=d.tasks.find(t=>t.id===id); if(!t)return;
-  t.done=!t.done; t.doneDate=t.done?today():null; save(d);
-  if(t.done){
-    showUndoToast('Task marked done.', ()=>{
-      const d2=load(); const t2=d2.tasks.find(x=>x.id===id); if(!t2)return;
-      t2.done=false; t2.doneDate=null; save(d2);
+  const g=(d.goals||[]).find(x=>x.id===id); if(!g)return;
+  g.done=!g.done; g.doneDate=g.done?today():null; save(d);
+  if(g.done){
+    showUndoToast('Goal marked done.', ()=>{
+      const d2=load(); const g2=(d2.goals||[]).find(x=>x.id===id); if(!g2)return;
+      g2.done=false; g2.doneDate=null; save(d2);
     });
   }
 };
 window.deleteTask = function(id){
-  const d=load(); d.tasks=d.tasks.filter(t=>t.id!==id); save(d);
+  const d=load(); d.goals=(d.goals||[]).filter(g=>g.id!==id); save(d);
 };
+
+// Subject-centered Event modal
+window.openSubjEventModal = function(subjId){
+  const d = load();
+  const s = d.subjects.find(x=>x.id===subjId);
+  if(!s) return;
+  const modal = document.getElementById('subj-event-modal');
+  if(!modal) return;
+  document.getElementById('subj-event-sid').value = subjId;
+  const badge = document.getElementById('subj-event-subj-label');
+  if(badge) badge.innerHTML = `<span class="subj-dot" style="display:inline-block;vertical-align:middle;margin-right:6px;background:${s.color}"></span>${esc(s.name)}`;
+  document.getElementById('subj-event-text').value = '';
+  document.getElementById('subj-event-date').value = '';
+  modal.style.display = 'flex';
+  setTimeout(()=>document.getElementById('subj-event-text')?.focus(), 40);
+};
+window.closeSubjEventModal = function(){
+  const modal = document.getElementById('subj-event-modal');
+  if(modal) modal.style.display = 'none';
+};
+window.submitSubjEvent = function(){
+  const subjId = document.getElementById('subj-event-sid')?.value || '';
+  const text = (document.getElementById('subj-event-text')?.value || '').trim();
+  const date = document.getElementById('subj-event-date')?.value || '';
+  if(!subjId || !text){ flash('subj-event-text'); return; }
+  const d = load();
+  d.events = d.events || [];
+  d.events.push({id:genId(),subjectId:subjId,text,date,done:false,createdAt:Date.now()});
+  save(d);
+  closeSubjEventModal();
+  if(typeof checkOnOpenNotifications === 'function') checkOnOpenNotifications();
+  showToast('Event added to Events tab', 'success');
+};
+
 window.toggleEvent = function(id){
   const d=load();
   const e=(d.events||[]).find(e=>e.id===id); if(!e)return;
   e.done=!e.done; save(d);
   if(e.done){
-    showUndoToast('Event marked done — moved to Completed list.', ()=>{
+    showUndoToast('Event marked done.', ()=>{
       const d2=load(); const e2=(d2.events||[]).find(x=>x.id===id); if(!e2)return;
       e2.done=false; save(d2);
     });
@@ -1304,6 +1442,56 @@ window.toggleEvent = function(id){
 };
 window.deleteEvent = function(id){
   const d=load(); d.events=(d.events||[]).filter(e=>e.id!==id); save(d);
+};
+
+// Discreet corner menu on subject/skill cards
+window.toggleSubjCornerMenu = function(subjId, ev){
+  if(ev) ev.stopPropagation();
+  const menu = document.getElementById('subj-menu-'+subjId);
+  const btn = document.getElementById('subj-menu-btn-'+subjId);
+  if(!menu) return;
+  const willOpen = !menu.classList.contains('open');
+  document.querySelectorAll('.subj-corner-menu.open').forEach(m=>m.classList.remove('open'));
+  document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b=>b.setAttribute('aria-expanded','false'));
+  if(willOpen){
+    menu.classList.add('open');
+    if(btn) btn.setAttribute('aria-expanded','true');
+  }
+};
+window.subjMenuAction = function(subjId, action, ev){
+  if(ev) ev.stopPropagation();
+  document.querySelectorAll('.subj-corner-menu.open').forEach(m=>m.classList.remove('open'));
+  document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b=>b.setAttribute('aria-expanded','false'));
+  const card = document.getElementById('sc-'+subjId);
+  if(action === 'goal'){
+    if(card) card.classList.add('open');
+    setTimeout(()=>document.getElementById('new-goal-'+subjId)?.focus(), 30);
+  } else if(action === 'task'){
+    if(card) card.classList.add('open');
+    setTimeout(()=>document.getElementById('new-task-'+subjId)?.focus(), 30);
+  } else if(action === 'fixed'){
+    shownFixedSubjs.add(subjId);
+    renderDiary();
+    const c2 = document.getElementById('sc-'+subjId);
+    if(c2) c2.classList.add('open');
+    setTimeout(()=>document.getElementById('new-ft-'+subjId)?.focus(), 40);
+  } else if(action === 'event'){
+    window.openSubjEventModal(subjId);
+  } else if(action === 'complete'){
+    window.completeSubject(subjId);
+  } else if(action === 'delete'){
+    window.deleteSubject(subjId);
+  }
+};
+
+window.switchOverviewTab = function(tab){
+  overviewTab = tab === 'events' ? 'events' : 'subjects';
+  document.getElementById('ov-tab-subjects')?.classList.toggle('active', overviewTab==='subjects');
+  document.getElementById('ov-tab-events')?.classList.toggle('active', overviewTab==='events');
+  document.getElementById('ov-tab-subjects')?.setAttribute('aria-selected', overviewTab==='subjects'?'true':'false');
+  document.getElementById('ov-tab-events')?.setAttribute('aria-selected', overviewTab==='events'?'true':'false');
+  document.getElementById('ov-pane-subjects')?.classList.toggle('active', overviewTab==='subjects');
+  document.getElementById('ov-pane-events')?.classList.toggle('active', overviewTab==='events');
 };
 
 // ── LOGBOOK ───────────────────────────────────────────────────
@@ -1435,6 +1623,39 @@ function renderAcademicsLogbook(d,el){
     </div>
   </details>`;
 
+  // Discreet subject management disclosure (add / archive / delete academic subjects)
+  const activeAcadSubjs = (d.subjects||[]).filter(s=>s.type!=='skill');
+  html += `<details class="lb-manage-disclosure">
+    <summary>
+      <span>Manage subjects (${activeAcadSubjs.length})</span>
+      <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </summary>
+    <div class="lb-manage-body">
+      <div class="lb-manage-form">
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="lb-new-acad-name">Subject name</label>
+          <input type="text" id="lb-new-acad-name" placeholder="" onkeydown="if(event.key==='Enter')addSubjectFromLogbook('academic')"/>
+        </div>
+        <div class="form-group" style="margin:0">
+          <label class="form-label">Accent color</label>
+          <div class="swatches" id="lb-acad-swatches">${COLORS.map((c,i)=>`<div class="swatch${lbAcadColor===c?' sel':''}" style="background:${c}" onclick="selectLbColor('academic',${i})"></div>`).join('')}</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="button" class="btn btn-primary btn-sm" onclick="addSubjectFromLogbook('academic')">Add subject</button>
+        </div>
+      </div>
+      ${activeAcadSubjs.length ? `<div class="lb-manage-list">
+        ${activeAcadSubjs.map(s=>`<div class="lb-manage-row">
+          <div class="lb-manage-row-name"><span class="subj-dot" style="background:${s.color}"></span><span>${esc(s.name)}</span></div>
+          <div class="lb-manage-row-actions">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="completeSubject('${s.id}')">Complete</button>
+            <button type="button" class="btn btn-ghost btn-sm lb-manage-danger" onclick="deleteSubject('${s.id}')">Delete</button>
+          </div>
+        </div>`).join('')}
+      </div>` : ''}
+    </div>
+  </details>`;
+
   // Only show active & completed semester accordions below (no 7 unstarted rows cluttering the screen)
   ALL_SEM_NUMS.forEach(num => {
     const uiState = getSemesterUIState(num, semesters);
@@ -1554,54 +1775,81 @@ function renderPersonalLogbook(d,el){
   const skills=(d.subjects||[]).filter(s=>s.type==='skill');
   const completedSkills=(d.completedSubjects||[]).filter(s=>s.type==='skill');
 
-  let html=lbBackBtn()+`<div style="font-family:var(--font-sans);font-size:1.25rem;font-weight:600;letter-spacing:-0.02em;color:var(--text);margin-bottom:1rem">◎ Personal Growth</div>`;
+  let html=lbBackBtn()+
+    `<div style="font-family:var(--font-display);font-size:1.9rem;font-weight:400;letter-spacing:-0.02em;color:var(--text);margin-bottom:4px">Personal growth</div>
+     <div style="font-size:0.84rem;color:var(--muted);margin-bottom:var(--s5)">Manage skills, goals, tasks, and completed milestones.</div>`;
+
+  // Discreet skill management disclosure (add / archive / delete skills)
+  html += `<details class="lb-manage-disclosure"${!skills.length&&!completedSkills.length?' open':''}>
+    <summary>
+      <span>Manage skills (${skills.length})</span>
+      <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </summary>
+    <div class="lb-manage-body">
+      <div class="lb-manage-form">
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="lb-new-skill-name">Skill name</label>
+          <input type="text" id="lb-new-skill-name" placeholder="" onkeydown="if(event.key==='Enter')addSubjectFromLogbook('skill')"/>
+        </div>
+        <div class="form-group" style="margin:0">
+          <label class="form-label">Accent color</label>
+          <div class="swatches" id="lb-skill-swatches">${COLORS.map((c,i)=>`<div class="swatch${lbSkillColor===c?' sel':''}" style="background:${c}" onclick="selectLbColor('skill',${i})"></div>`).join('')}</div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="button" class="btn btn-primary btn-sm" onclick="addSubjectFromLogbook('skill')">Add skill</button>
+        </div>
+      </div>
+      ${skills.length ? `<div class="lb-manage-list">
+        ${skills.map(s=>`<div class="lb-manage-row">
+          <div class="lb-manage-row-name"><span class="subj-dot" style="background:${s.color}"></span><span>${esc(s.name)}</span></div>
+          <div class="lb-manage-row-actions">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="completeSubject('${s.id}')">Complete</button>
+            <button type="button" class="btn btn-ghost btn-sm lb-manage-danger" onclick="deleteSubject('${s.id}')">Delete</button>
+          </div>
+        </div>`).join('')}
+      </div>` : ''}
+    </div>
+  </details>`;
 
   if(!skills.length&&!completedSkills.length){
-    html+=`<div class="empty"><div class="empty-icon" style="font-size:2rem">◎</div><div class="empty-text">No skills yet. Open the Tools panel to add one.</div></div>`;
+    html+=`<div class="empty"><div class="empty-text">No skills yet. Expand Manage skills above to add one.</div></div>`;
     el.innerHTML=html; return;
   }
 
   const buildSkillBody=(s, isArchive)=>{
     const allEvts   = isArchive ? (s.eventsSnapshot||[])  : (d.events||[]).filter(e=>e.subjectId===s.id);
-    const allTasks  = isArchive ? (s.snapshot||[])         : d.tasks.filter(t=>t.subjectId===s.id);
-    const allTgts   = isArchive ? (s.targetsSnapshot||[])  : (d.targets[s.id]||[]).filter(t=>!t.carried);
+    const allGoals  = isArchive ? (s.goalsSnapshot||s.snapshot||[]) : (d.goals||[]).filter(g=>g.subjectId===s.id);
+    const allTasks  = isArchive ? (s.tasksSnapshot||s.targetsSnapshot||[]) : (d.tasks[s.id]||[]).filter(t=>!t.carried);
 
     const doneEvts  = allEvts.filter(e=>e.done);
     const pendEvts  = allEvts.filter(e=>!e.done);
+    const doneGoals = allGoals.filter(g=>g.done);
+    const pendGoals = allGoals.filter(g=>!g.done);
     const doneTasks = allTasks.filter(t=>t.done);
     const pendTasks = allTasks.filter(t=>!t.done);
-    const doneTgts  = allTgts.filter(t=>t.done);
-    const pendTgts  = allTgts.filter(t=>!t.done);
 
     let body='';
-
-    // Events
+    if(allGoals.length){
+      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label cyan">Goals <span class="lb-skill-count">${doneGoals.length}/${allGoals.length}</span></div>`;
+      body+=doneGoals.map(g=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(g.text)}</span></div>`).join('');
+      body+=pendGoals.map(g=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(g.text)}${g.date?` <span class="lb-evt-date">· Due ${fmtDate(g.date)}</span>`:''}</span></div>`).join('');
+      body+='</div>';
+    }
+    if(allTasks.length){
+      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label orange">Tasks <span class="lb-skill-count">${doneTasks.length}/${allTasks.length}</span></div>`;
+      body+=doneTasks.map(t=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(t.text)}${t.date?` <span class="lb-evt-date">· ${fmtDate(t.date)}</span>`:''}</span></div>`).join('');
+      const shownPend=pendTasks.slice(0,8);
+      body+=shownPend.map(t=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(t.text)}</span></div>`).join('');
+      if(pendTasks.length>8) body+=`<div style="font-size:0.68rem;color:var(--muted);padding:3px 0">+${pendTasks.length-8} more pending</div>`;
+      body+='</div>';
+    }
     if(allEvts.length){
-      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label amber">◉ Events <span class="lb-skill-count">${doneEvts.length}/${allEvts.length}</span></div>`;
+      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label amber">Events <span class="lb-skill-count">${doneEvts.length}/${allEvts.length}</span></div>`;
       body+=doneEvts.map(e=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`).join('');
       body+=pendEvts.map(e=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`).join('');
       body+='</div>';
     }
-
-    // Tasks
-    if(allTasks.length){
-      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label cyan">≣ Tasks <span class="lb-skill-count">${doneTasks.length}/${allTasks.length}</span></div>`;
-      body+=doneTasks.map(t=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(t.text)}</span></div>`).join('');
-      body+=pendTasks.map(t=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(t.text)}${t.date?` <span class="lb-evt-date">· Due ${fmtDate(t.date)}</span>`:''}</span></div>`).join('');
-      body+='</div>';
-    }
-
-    // Targets
-    if(allTgts.length){
-      body+=`<div class="lb-skill-section"><div class="lb-skill-sec-label orange">◆ Targets <span class="lb-skill-count">${doneTgts.length}/${allTgts.length}</span></div>`;
-      body+=doneTgts.map(t=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(t.text)}${t.date?` <span class="lb-evt-date">· ${fmtDate(t.date)}</span>`:''}</span></div>`).join('');
-      const shownPend=pendTgts.slice(0,8);
-      body+=shownPend.map(t=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(t.text)}</span></div>`).join('');
-      if(pendTgts.length>8) body+=`<div style="font-size:0.68rem;color:var(--muted);padding:3px 0">+${pendTgts.length-8} more pending…</div>`;
-      body+='</div>';
-    }
-
-    if(!body) body=`<div style="font-size:0.75rem;color:var(--muted);padding:8px 0;font-style:italic">Nothing recorded yet.</div>`;
+    if(!body) body=`<div style="font-size:0.75rem;color:var(--muted);padding:8px 0">Nothing recorded yet.</div>`;
     return body;
   };
 
@@ -1609,12 +1857,10 @@ function renderPersonalLogbook(d,el){
     html+=`<div class="lb-section-title" style="color:var(--cyan);margin-bottom:10px">Currently Learning</div>`;
     html+=skills.map(s=>{
       const allEvts=(d.events||[]).filter(e=>e.subjectId===s.id);
-      const allTasks=d.tasks.filter(t=>t.subjectId===s.id);
-      const allTgts=(d.targets[s.id]||[]).filter(t=>!t.carried);
+      const allGoals=(d.goals||[]).filter(g=>g.subjectId===s.id);
       const subjId='lb-skill-'+s.id;
       const doneE=allEvts.filter(e=>e.done).length;
-      const doneT=allTasks.filter(t=>t.done).length;
-      const doneTg=allTgts.filter(t=>t.done).length;
+      const doneG=allGoals.filter(g=>g.done).length;
       return `<div class="lb-subj-block" id="${subjId}">
         <div class="lb-subj-header" onclick="toggleLbSubj('${subjId}')">
           <div style="display:flex;align-items:center;gap:8px">
@@ -1623,7 +1869,7 @@ function renderPersonalLogbook(d,el){
             <span class="lb-sem-status active">Active</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
-            <span style="font-size:0.67rem;color:var(--muted)">${doneT}/${allTasks.length} tasks · ${doneE}/${allEvts.length} events</span>
+            <span style="font-size:0.67rem;color:var(--muted)">${doneG}/${allGoals.length} goals · ${doneE}/${allEvts.length} events</span>
             <span class="lb-subj-chevron">▼</span>
           </div>
         </div>
@@ -1639,10 +1885,9 @@ function renderPersonalLogbook(d,el){
     html+=`<div class="lb-section-title" style="color:var(--green);margin-top:18px;margin-bottom:10px">Completed Skills</div>`;
     html+=completedSkills.map(s=>{
       const evSnap=s.eventsSnapshot||[];
-      const taskSnap=s.snapshot||[];
-      const tgtSnap=s.targetsSnapshot||[];
+      const goalSnap=s.goalsSnapshot||s.snapshot||[];
       const doneE=evSnap.filter(e=>e.done).length;
-      const doneT=taskSnap.filter(t=>t.done).length;
+      const doneG=goalSnap.filter(g=>g.done).length;
       const subjId='lb-skill-done-'+s.id;
       return `<div class="lb-subj-block completed" id="${subjId}">
         <div class="lb-subj-header" onclick="toggleLbSubj('${subjId}')">
@@ -1652,7 +1897,7 @@ function renderPersonalLogbook(d,el){
             <span class="lb-sem-status completed">Done ${fmtDate(s.completedDate)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
-            <span style="font-size:0.67rem;color:var(--muted)">${doneT}/${taskSnap.length} tasks · ${doneE}/${evSnap.length} events</span>
+            <span style="font-size:0.67rem;color:var(--muted)">${doneG}/${goalSnap.length} goals · ${doneE}/${evSnap.length} events</span>
             <span class="lb-subj-chevron">▼</span>
           </div>
         </div>
@@ -1708,9 +1953,9 @@ function renderCompleted(){
             <span style="font-size:0.68rem;color:var(--green);margin-left:auto">✓ Completed</span>
           </div>
           <div style="font-size:0.7rem;color:var(--muted)">
-            Completed on ${fmtDate(s.completedDate)} · ${s.doneTasks}/${s.totalTasks} tasks done
+            Completed on ${fmtDate(s.completedDate)} · ${(s.doneGoals??s.doneTasks??0)}/${(s.totalGoals??s.totalTasks??0)} goals done
           </div>
-          ${s.snapshot&&s.snapshot.length?`<div style="font-size:0.65rem;color:var(--muted);margin-top:4px">${s.snapshot.slice(0,5).map(t=>`<span style="color:${t.done?'var(--green)':'var(--muted)'};margin-right:8px">${t.done?'✓':'○'} ${esc(t.text)}</span>`).join('')}${s.snapshot.length>5?'<span style="color:var(--muted)">+more</span>':''}</div>`:''}
+          ${((s.goalsSnapshot||s.snapshot||[]).length)?`<div style="font-size:0.65rem;color:var(--muted);margin-top:4px">${(s.goalsSnapshot||s.snapshot||[]).slice(0,5).map(g=>`<span style="color:${g.done?'var(--green)':'var(--muted)'};margin-right:8px">${g.done?'✓':'○'} ${esc(g.text)}</span>`).join('')}${(s.goalsSnapshot||s.snapshot||[]).length>5?'<span style="color:var(--muted)">+more</span>':''}</div>`:''}
         </div>
       </div>`).join('');
   }
@@ -1738,8 +1983,10 @@ function renderCompleted(){
 window.toggleUrgent = function(){ urgentOn=!urgentOn; updateUrgentBtn(); };
 function updateUrgentBtn(){
   const btn=document.getElementById('urgent-btn');
+  if(!btn) return;
   btn.className='urgent-toggle-btn'+(urgentOn?' on':'');
-  document.getElementById('urgent-label').textContent=urgentOn?'Urgent — ON':'Mark Urgent';
+  const lbl=document.getElementById('urgent-label');
+  if(lbl) lbl.textContent=urgentOn?'Urgent — ON':'Mark Urgent';
 }
 function flash(id){
   const el=document.getElementById(id); if(!el)return;
@@ -1773,17 +2020,16 @@ function showUndoToast(msg, undoCb){
 
 // ── SIDEBAR ───────────────────────────────────────────────────
 window.toggleSidebar = function(){
-  sidebarOpen=!sidebarOpen;
-  document.getElementById('sidebar').classList.toggle('open',sidebarOpen);
-  document.getElementById('sidebar-backdrop').classList.toggle('open',sidebarOpen);
-  document.getElementById('main-content').classList.toggle('shifted',sidebarOpen&&window.innerWidth>768);
-  const fab=document.getElementById('quick-add-fab');
-  if(fab) fab.style.opacity=sidebarOpen?'0':'1';
+  // Generic quick-add drawer replaced by subject-centered adding and Logbook management.
+  switchTab('logbook'); setNavActive('logbook'); setMobNavActive('logbook');
+  logbookView='academics'; renderLogbook();
 };
 
 // ── SWATCHES & SELECT ─────────────────────────────────────────
 function renderSwatches(){
-  document.getElementById('swatch-container').innerHTML=COLORS.map((c,i)=>
+  const el = document.getElementById('swatch-container');
+  if(!el) return;
+  el.innerHTML=COLORS.map((c,i)=>
     `<div class="swatch${selectedColor===c?' sel':''}" style="background:${c}" onclick="selectColor(${i})"></div>`
   ).join('');
 }
@@ -1791,26 +2037,10 @@ window.selectColor = function(i){ selectedColor=COLORS[i]; renderSwatches(); };
 window.renderSwatches = renderSwatches;
 
 function renderSelect(){
-  const d=load(); const sel=document.getElementById('task-subj'); const cur=sel.value;
-  // Group: skills first, then academic subjects
-  const skills=d.subjects.filter(s=>s.type==='skill');
-  const acad=d.subjects.filter(s=>s.type!=='skill');
-  let opts='<option value="">Select…</option>';
-  if(skills.length) opts+='<optgroup label="◎ Skills">'+skills.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')+'</optgroup>';
-  if(acad.length) opts+='<optgroup label="◇ Academics">'+acad.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')+'</optgroup>';
-  sel.innerHTML=opts;
-  if(cur) sel.value=cur;
+  // No global add-drawer select; goals, tasks, and events are added directly inside each subject.
 }
 
-// ── BANNER + TYPE HELPERS ────────────────────────────────────
-window.setSbjType = function(type){
-  document.getElementById('subj-type-academic').classList.toggle('sel-type', type==='academic');
-  document.getElementById('subj-type-skill').classList.toggle('sel-type', type==='skill');
-  const isSkill = type==='skill';
-  document.getElementById('subj-name-label').textContent = isSkill?'Skill Name':'Subject Name';
-  document.getElementById('add-subj-btn').textContent = isSkill?'+ Add Skill':'+ Add Subject';
-  document.getElementById('subj-name').placeholder = isSkill?'e.g. Guitar, Coding, Design…':'e.g. DSA, Physics, Maths…';
-};
+window.setSbjType = function(){};
 
 function updateBanners(){
   const d=load();
@@ -1819,24 +2049,18 @@ function updateBanners(){
   const acSubjs=d.subjects.filter(s=>s.type!=='skill');
   // Academic banner sub-text — show subject count + semester
   let acSub='';
-  if(activeSem){
-    const semSubjCount = acSubjs.filter(s=>s.semesterId===activeSem.id).length;
-    acSub = `${activeSem.label} · ${semSubjCount} subject${semSubjCount!==1?'s':''}`;
-  } else {
-    const sems = d.semesters||[];
-    let nextAvail = null;
-    for(const num of ALL_SEM_NUMS){if(getSemesterUIState(num,sems)==='available'){nextAvail=num;break;}}
-    acSub = 'All subjects';
-  }
+  acSub = `${acSubjs.length} subject${acSubjs.length===1?'':'s'}`;
   const acadSubEl = document.getElementById('academics-sub');
   if(acadSubEl) acadSubEl.textContent=acSub;
   // Personal banner — active skills count + streak info
   const activeSkills=skills.filter(s=>!s.completedDate);
   const personalSubEl = document.getElementById('personal-sub');
   if(personalSubEl) personalSubEl.textContent=activeSkills.length+' active · '+(skills.filter(s=>s.completedDate).length)+' completed';
-  // Show/hide banners
-  document.getElementById('personal-banner').style.display=skills.length?'block':'none';
-  document.getElementById('academics-banner').style.display=(acSubjs.length||activeSem)?'block':'none';
+  // Always keep Academics section visible so zero-state directs users to Logbook -> Academics.
+  const pBanner = document.getElementById('personal-banner');
+  const aBanner = document.getElementById('academics-banner');
+  if(pBanner) pBanner.style.display = skills.length ? 'block' : 'none';
+  if(aBanner) aBanner.style.display = 'block';
 }
 
 // Override renderDiary to render skills first then academic subjects
@@ -1953,14 +2177,14 @@ window.onSessionSubjChange = function(){
   const d   = load();
   const tod = today();
   const items = [];
-  (d.fixedTargets[sid]||[]).forEach(ft=>{
+  (d.fixedTasks[sid]||[]).forEach(ft=>{
     if(!isFTDone(sid,ft.id)) items.push({id:'ft_'+ft.id,text:ft.text,type:'fixed'});
   });
-  (d.targets[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
-    items.push({id:'tg_'+t.id,text:t.text,type:'target'});
+  (d.tasks[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
+    items.push({id:'tg_'+t.id,text:t.text,type:'task'});
   });
-  d.tasks.filter(t=>t.subjectId===sid&&!t.done).forEach(t=>{
-    items.push({id:'tk_'+t.id,text:t.text,type:'task'});
+  (d.goals||[]).filter(g=>g.subjectId===sid&&!g.done).forEach(g=>{
+    items.push({id:'gl_'+g.id,text:g.text,type:'goal'});
   });
 
   if(!items.length){
@@ -2001,14 +2225,14 @@ window.startSession = function(){
   const tod = today();
 
   const allItems = [];
-  (d.fixedTargets[sid]||[]).forEach(ft=>{
+  (d.fixedTasks[sid]||[]).forEach(ft=>{
     if(!isFTDone(sid,ft.id)) allItems.push({id:'ft_'+ft.id,text:ft.text,type:'fixed'});
   });
-  (d.targets[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
-    allItems.push({id:'tg_'+t.id,text:t.text,type:'target'});
+  (d.tasks[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
+    allItems.push({id:'tg_'+t.id,text:t.text,type:'task'});
   });
-  d.tasks.filter(t=>t.subjectId===sid&&!t.done).forEach(t=>{
-    allItems.push({id:'tk_'+t.id,text:t.text,type:'task'});
+  (d.goals||[]).filter(g=>g.subjectId===sid&&!g.done).forEach(g=>{
+    allItems.push({id:'gl_'+g.id,text:g.text,type:'goal'});
   });
   const chosenTargets = [];
   allItems.forEach(it=>{ if(_sessionTargets.has(it.id)) chosenTargets.push({text:it.text,type:it.type}); });
@@ -2055,7 +2279,7 @@ function buildFocusDisplay(targets){
   const el = document.getElementById('session-focus-display');
   if(!el) return;
   if(!targets || !targets.length){
-    el.innerHTML='<div style="font-size:0.8rem;color:var(--muted);font-style:italic">No specific targets selected.</div>';
+    el.innerHTML='<div style="font-size:0.8rem;color:var(--muted);font-style:italic">No specific items selected.</div>';
     return;
   }
   el.innerHTML=`<div class="session-field-label" style="color:var(--cyan);margin-bottom:6px">FOCUS — THIS SESSION</div>`+
@@ -2128,7 +2352,7 @@ function renderSessionLog(){
           <div class="session-log-subject">${esc(sess.subjectName)}</div>
           <div class="session-log-duration">${fmtDuration(sess.durationSecs||0)}</div>
         </div>
-        <div class="session-log-meta">${sess.startTime||''} · ${tgts.length} target${tgts.length!==1?'s':''} planned</div>
+        <div class="session-log-meta">${sess.startTime||''} · ${tgts.length} item${tgts.length!==1?'s':''} planned</div>
         ${tgts.length?`<div class="session-log-tasks">${tgts.slice(0,5).map(t=>`<span class="session-log-task">${esc(t.text?.length>26?t.text.slice(0,24)+'…':t.text||'')}</span>`).join('')}${tgts.length>5?`<span class="session-log-task">+${tgts.length-5}</span>`:''}</div>`:''}
       </div>`;
     });
@@ -2600,13 +2824,13 @@ function computeTodayTargetStats(){
   let pendingTargets = 0, doneToday = 0, totalTargetsToday = 0;
   const overdueTargets = [];
   d.subjects.forEach(s=>{
-    const ftd_today = ((d.fixedTargetDone||{})[tod]||{})[s.id]||{};
-    (d.fixedTargets[s.id]||[]).forEach(ft=>{
+    const ftd_today = ((d.fixedTaskDone||{})[tod]||{})[s.id]||{};
+    (d.fixedTasks[s.id]||[]).forEach(ft=>{
       if(ftd_today[ft.id]) doneToday++; else pendingTargets++;
     });
-    totalTargetsToday += (d.fixedTargets[s.id]||[]).length;
+    totalTargetsToday += (d.fixedTasks[s.id]||[]).length;
 
-    (d.targets[s.id]||[]).forEach(t=>{
+    (d.tasks[s.id]||[]).forEach(t=>{
       // A target counts as "done today" when it was actually finished today
       // (doneDate===tod) — regardless of which day it was originally due.
       // Falls back to `date` for legacy records saved before doneDate existed.
@@ -2633,227 +2857,142 @@ function renderStats(){
 
 // ── EVENTS PANEL ──────────────────────────────────────────────
 function renderEventsPanel(){
+  const listEl = document.getElementById('events-list');
+  if(!listEl) return;
   const d=load(); const tod=today();
-  const events=(d.events||[]).sort((a,b)=>{
+  const events=[...(d.events||[])].sort((a,b)=>{
     if(!a.date&&!b.date)return 0; if(!a.date)return 1; if(!b.date)return -1;
     return a.date.localeCompare(b.date);
   });
-  const shown=events.filter(e=>!e.done&&(!e.date||e.date>=tod));
-  if(!shown.length){
-    document.getElementById('events-list').innerHTML='<div class="empty-events">No upcoming events. Use Add to create one.</div>';
-    return;
-  }
-  document.getElementById('events-list').innerHTML=shown.map(e=>{
-    const s=d.subjects.find(s=>s.id===e.subjectId);
+  const upcoming = events.filter(e=>!e.done);
+  const completed = events.filter(e=>e.done);
+  const countEl = document.getElementById('ov-events-count');
+  if(countEl) countEl.textContent = upcoming.length ? String(upcoming.length) : '';
+
+  const renderRow = (e) => {
+    const s=d.subjects.find(x=>x.id===e.subjectId);
     const du=daysUntil(e.date);
     let badge='',badgeTxt='';
     if(e.done){badge='days-done';badgeTxt='Done';}
     else if(du===null){badge='days-future';badgeTxt='No date';}
     else if(du<0){badge='days-soon';badgeTxt='Overdue';}
-    else if(du===0){badge='days-soon';badgeTxt='Today!';}
+    else if(du===0){badge='days-soon';badgeTxt='Today';}
     else if(du<=3){badge='days-soon';badgeTxt=du+'d left';}
     else if(du<=7){badge='days-upcoming';badgeTxt=du+'d left';}
     else{badge='days-future';badgeTxt=du+'d left';}
-    return `<div class="event-item">
+    return `<div class="event-item"${e.done?' style="opacity:0.72"':''}>
       <div class="event-cb${e.done?' done':''}" onclick="toggleEvent('${e.id}')">${e.done?'✓':''}</div>
       <div class="event-body">
         <div class="event-title${e.done?' done':''}">
           ${s?`<span class="event-subj-chip" style="color:${s.color};background:${s.color}1a;border-color:${s.color}40">${esc(s.name)}</span>`:''}
           <span>${esc(e.text)}</span>
         </div>
-        <div class="event-meta">${e.date?'▦ '+fmtDate(e.date):'No date set'}</div>
+        <div class="event-meta">${e.date?fmtDate(e.date):'No date set'}</div>
       </div>
       <span class="event-days-badge ${badge}">${badgeTxt}</span>
-      <button class="btn btn-ghost btn-sm" onclick="deleteEvent('${e.id}')">×</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="openEditEventModal('${e.id}')" aria-label="Edit event" title="Edit date">Edit</button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="deleteEvent('${e.id}')" aria-label="Delete event">×</button>
     </div>`;
-  }).join('');
+  };
+
+  let html = upcoming.length
+    ? upcoming.map(renderRow).join('')
+    : '<div class="empty-events">No upcoming events. Open a subject’s menu (⋯) to add one.</div>';
+
+  if(completed.length){
+    html += `<details class="ov-events-completed-disc">
+      <summary>Completed events (${completed.length})</summary>
+      <div class="ov-events-completed-list">${completed.map(renderRow).join('')}</div>
+    </details>`;
+  }
+  listEl.innerHTML = html;
 }
 
 // ── DIARY ─────────────────────────────────────────────────────
 function renderDiary(){
   const d=load(); const tod=today();
-  const urgent=d.tasks.filter(t=>t.urgent&&!t.done);
+  const urgent=(d.goals||[]).filter(g=>g.urgent&&!g.done);
   const ub=document.getElementById('urgent-banner');
-  if(urgent.length){
-    ub.style.display='block';
-    ub.innerHTML=`<div class="urgent-banner">
-      <div class="urgent-banner-title">! ${urgent.length} Urgent Task${urgent.length>1?'s':''}</div>
-      ${urgent.map(t=>{const s=d.subjects.find(s=>s.id===t.subjectId);
-        return`<div class="task-row" style="border-radius:8px;margin-bottom:4px">
-          <div class="task-cb${t.done?' done':''}" onclick="toggleTask('${t.id}')">${t.done?'✓':''}</div>
-          <div class="task-body">
-            <div class="task-text${t.done?' done':''}">${esc(t.text)}</div>
-            <div class="task-subinfo">${s?`<span style="color:${s.color}">${esc(s.name)}</span>`:''} ${t.date?'· Due '+fmtDate(t.date)+(isOverdue(t.date)&&!t.done?' <span style="color:var(--red)">overdue</span>':''):''}</div>
-          </div>
-          <button class="btn btn-ghost btn-sm" onclick="deleteTask('${t.id}')">×</button>
-        </div>`;}).join('')}
-    </div>`;
-  } else { ub.style.display='none'; }
+  if(ub){
+    if(urgent.length){
+      ub.style.display='block';
+      ub.innerHTML=`<div class="urgent-banner">
+        <div class="urgent-banner-title">${urgent.length} urgent goal${urgent.length>1?'s':''}</div>
+        ${urgent.map(g=>{const s=d.subjects.find(x=>x.id===g.subjectId);
+          return`<div class="task-row" style="border-radius:8px;margin-bottom:4px">
+            <div class="task-cb${g.done?' done':''}" onclick="toggleTask('${g.id}')">${g.done?'✓':''}</div>
+            <div class="task-body">
+              <div class="task-text${g.done?' done':''}">${esc(g.text)}</div>
+              <div class="task-subinfo">${s?`<span style="color:${s.color}">${esc(s.name)}</span>`:''} ${g.date?'· Due '+fmtDate(g.date)+(isOverdue(g.date)&&!g.done?' <span style="color:var(--red)">overdue</span>':''):''}</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="deleteTask('${g.id}')" aria-label="Delete goal">×</button>
+          </div>`;}).join('')}
+      </div>`;
+    } else { ub.style.display='none'; }
+  }
 
   const area=document.getElementById('subjects-area');
   const skillsArea=document.getElementById('skills-area');
   const skills=d.subjects.filter(s=>s.type==='skill');
   const acad=d.subjects.filter(s=>s.type!=='skill');
-  if(!d.subjects.length){
-    if(area) area.innerHTML=`<div class="empty"><div class="empty-icon" style="font-size:2rem">◈</div><div class="empty-text">No subjects yet. Click <strong>+ Add / Tools</strong> in the sidebar to add one.</div></div>`;
-    if(skillsArea) skillsArea.innerHTML='';
+
+  if(skillsArea){
+    skillsArea.innerHTML = skills.length
+      ? skills.map(s=>renderSubjCard(s,d,tod)).join('')
+      : '<div style="padding:8px 0;font-size:0.8rem;color:var(--muted)">No skills yet. Manage skills in Logbook → Personal growth.</div>';
+  }
+
+  if(!area) return;
+  if(!acad.length){
+    area.innerHTML = `<div class="empty">
+      <div class="empty-text">No academic subjects yet. Add subjects in <strong>Logbook → Academics</strong>.</div>
+      <button type="button" class="btn btn-sm" style="margin-top:6px" onclick="switchTab('logbook');setNavActive('logbook');setMobNavActive('logbook');logbookView='academics';renderLogbook()">Open Academics</button>
+    </div>`;
     return;
   }
-  // Render skills into skills-area
-  if(skillsArea){
-    if(skills.length){
-      skillsArea.innerHTML=skills.map(s=>renderSubjCard(s,d,tod)).join('');
-    } else {
-      skillsArea.innerHTML='<div style="padding:8px 0;font-size:0.78rem;color:var(--muted);font-style:italic">No skills yet — open Tools panel to add one.</div>';
-    }
-  }
-
-  area.innerHTML=acad.length ? acad.map(s=>{
-    const tasks=d.tasks.filter(t=>t.subjectId===s.id);
-    const doneCount=tasks.filter(t=>t.done).length;
-    const pct=tasks.length?Math.round(doneCount/tasks.length*100):0;
-    const todayTargets=(d.targets[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
-    const doneTargets=todayTargets.filter(t=>t.done).length;
-    const fts=d.fixedTargets[s.id]||[];
-    const ftDoneToday=fts.filter(ft=>isFTDone(s.id,ft.id)).length;
-
-    const ftSection=`<div class="ft-section">
-      <div class="ft-header">
-        <span class="ft-label">★ Fixed Daily</span>
-        <span class="ft-count">${ftDoneToday}/${fts.length} done today</span>
-      </div>
-      ${fts.map(ft=>{const done=isFTDone(s.id,ft.id);return`
-        <div class="ft-row">
-          <div class="ft-cb${done?' done':''}" onclick="toggleFixedTarget('${s.id}','${ft.id}')">${done?'✓':''}</div>
-          <div class="ft-text${done?' done':''}">${esc(ft.text)}</div>
-          <button class="btn btn-ghost btn-sm" onclick="deleteFixedTarget('${s.id}','${ft.id}')">×</button>
-        </div>`;}).join('')}
-      <div class="add-ft-row">
-        <input type="text" id="new-ft-${s.id}" placeholder="" style="flex:1;font-size:0.82rem"
-          onkeydown="if(event.key==='Enter')addFixedTarget('${s.id}')"/>
-        <button class="btn btn-sm btn-primary" onclick="addFixedTarget('${s.id}')">+</button>
-      </div>
-    </div>`;
-
-    const targetSection=`<div>
-      <div class="daily-targets-header">
-        <span class="daily-targets-label">◆ Today's Targets</span>
-        <span style="font-size:0.66rem;color:var(--muted);font-family:'JetBrains Mono',monospace">${tod} · ${doneTargets}/${todayTargets.length}</span>
-      </div>
-      ${todayTargets.length?todayTargets.map(t=>`
-        <div class="target-row${t.date<tod?' carried':''}">
-          <div class="target-cb${t.done?' done':''}" onclick="toggleTarget('${s.id}','${t.id}')">${t.done?'✓':''}</div>
-          <div class="target-body">
-            <div class="target-text${t.done?' done':''}">${esc(t.text)}</div>
-            ${t.date<tod?`<div class="target-subinfo">Since ${fmtDate(t.date)}</div>`:''}
-          </div>
-          ${t.date<tod?'<span class="carried-badge">carried</span>':''}
-          <button class="btn btn-ghost btn-sm" onclick="deleteTarget('${s.id}','${t.id}')">×</button>
-        </div>`).join('')
-      :'<div style="padding:8px 1.2rem;font-size:0.78rem;color:var(--muted)">No targets today.</div>'}
-      <div class="add-target-row">
-        <input type="text" id="new-target-${s.id}" placeholder="" style="flex:1;font-size:0.82rem"
-          onkeydown="if(event.key==='Enter')addTarget('${s.id}')"/>
-        <button class="btn btn-sm btn-primary" onclick="addTarget('${s.id}')">+</button>
-      </div>
-    </div>`;
-
-    const tasksSection=tasks.length?`<div>
-      <div class="tasks-header"><span class="tasks-label">≣ Tasks</span></div>
-      ${tasks.map(t=>{const od=isOverdue(t.date)&&!t.done;
-        return`<div class="task-row">
-          <div class="task-cb${t.done?' done':''}" onclick="toggleTask('${t.id}')">${t.done?'✓':''}</div>
-          <div class="task-body">
-            <div class="task-text${t.done?' done':''}">${esc(t.text)}</div>
-            ${t.date?`<div class="task-subinfo" style="${od?'color:var(--red)':''}">Due ${fmtDate(t.date)}${od?' · Overdue':''}</div>`:''}
-          </div>
-          ${t.urgent&&!t.done?'<span class="badge badge-urgent">Urgent</span>':''}
-          ${t.done?'<span class="badge badge-done">Done</span>':''}
-          <button class="btn btn-ghost btn-sm" onclick="deleteTask('${t.id}')">×</button>
-        </div>`;}).join('')}
-    </div>`:'';
-
-    // Last session info for this academic subject
-    const sessions_s=(d.sessions||[]).filter(ss=>ss.subjectId===s.id).sort((a,b)=>b.date>a.date?1:b.date<a.date?-1:0);
-    const lastSess_s=sessions_s[0];
-    let lastSessText_s='Never';
-    if(lastSess_s){const du=daysUntil(lastSess_s.date);if(du===0)lastSessText_s='Today';else if(du===-1)lastSessText_s='Yesterday';else if(du!==null&&du<0)lastSessText_s=Math.abs(du)+'d ago';else lastSessText_s=fmtDate(lastSess_s.date);}
-    const totalToday_s=fts.length+todayTargets.length;
-    const doneAllToday_s=ftDoneToday+doneTargets;
-    const todayPct_s=totalToday_s>0?Math.round(doneAllToday_s/totalToday_s*100):null;
-    const todayColor_s=todayPct_s===null?'var(--muted)':todayPct_s===100?'var(--green)':todayPct_s>=50?'var(--amber)':'var(--accent)';
-    return`<div class="subj-card" id="sc-${s.id}">
-      <div class="subj-header" onclick="toggleSubjCard('${s.id}')">
-        <div class="subj-dot" style="background:${s.color}"></div>
-        <span class="subj-name">${esc(s.name)}</span>
-        <span class="subj-chevron">▼</span>
-      </div>
-      <div class="subj-progress"><div class="subj-progress-fill" style="width:${pct}%;background:${s.color}"></div></div>
-      <div class="subj-card-info">
-        <div class="subj-card-stats">
-          ${totalToday_s>0?`<div class="subj-stat"><div class="subj-stat-dot" style="background:${todayColor_s}"></div><div class="subj-stat-val" style="color:${todayColor_s}">${doneAllToday_s}/${totalToday_s}</div><div class="subj-stat-label">today</div></div>`:''}
-          ${(d.tasks.filter(t=>t.subjectId===s.id)).length>0?`<div class="subj-stat"><div class="subj-stat-dot" style="background:var(--muted)"></div><div class="subj-stat-val">${doneCount}/${tasks.length}</div><div class="subj-stat-label">tasks</div></div>`:''}
-          ${pct>0?`<div class="subj-stat"><div class="subj-stat-val" style="color:var(--muted)">${pct}%</div></div>`:''}
-        </div>
-        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
-          <div class="subj-last-session">${lastSessText_s}</div>
-          <button class="btn btn-ghost btn-sm" title="Mark course complete" onclick="event.stopPropagation();completeSubject('${s.id}')" style="color:var(--green)">◇</button>
-          <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();deleteSubject('${s.id}')">×</button>
-        </div>
-      </div>
-      <div class="subj-tasks">${ftSection}${targetSection}${tasksSection}</div>
-    </div>`;
-  }).join('') : (() => {
-    // No academic subjects — check semester state for helpful message
-    const sems = d.semesters||[];
-    const activeSem2 = sems.find(s=>s.status==='active');
-    if(activeSem2){
-      return `<div class="empty"><div class="empty-icon" style="font-size:2rem">◇</div><div class="empty-text">No subjects in ${activeSem2.label} yet. Open <strong>+ Add / Tools</strong> to add one.</div></div>`;
-    }
-    // Find next available
-    let nextAvail = null;
-    for(const num of ALL_SEM_NUMS){
-      const uiState = getSemesterUIState(num, sems);
-      if(uiState === 'available'){ nextAvail = num; break; }
-    }
-    if(nextAvail){
-      return `<div style="background:var(--hairline-faint);border:1px solid var(--border);border-radius:12px;padding:1.4rem;text-align:center;margin:0.5rem 0">
-        <div style="font-size:1.5rem;margin-bottom:8px">◇</div>
-        <div style="font-weight:700;font-size:0.95rem;color:var(--text);margin-bottom:6px">No semester is currently active</div>
-        <div style="font-size:0.78rem;color:var(--muted);margin-bottom:14px">Semester ${nextAvail} is ready to begin whenever you are.</div>
-        <button class="btn btn-primary" onclick="switchTab('logbook');setNavActive('logbook');logbookView='academics';renderLogbook()">Go to Semester Management</button>
-      </div>`;
-    }
-    return `<div class="empty"><div class="empty-icon" style="font-size:2rem">◈</div><div class="empty-text">No subjects yet. Click <strong>+ Add / Tools</strong> to add one.</div></div>`;
-  })();
+  area.innerHTML = acad.map(s=>renderSubjCard(s,d,tod)).join('');
 }
 window.toggleSubjCard = function(id){ document.getElementById('sc-'+id)?.classList.toggle('open'); };
 
-function buildFtSection(s,fts,ftDoneToday){
-  return `<div class="ft-section">
-    <div class="ft-header">
-      <span class="ft-label">★ Fixed Daily</span>
-      <span class="ft-count">${ftDoneToday}/${fts.length} done today</span>
+function buildGoalsSection(s, goals){
+  return `<div class="tasks-section">
+    <div class="tasks-header">
+      <span class="tasks-label">Goals</span>
+      <span class="ft-count">${goals.filter(g=>g.done).length}/${goals.length}</span>
     </div>
-    ${fts.map(ft=>{const done=isFTDone(s.id,ft.id);return`
-      <div class="ft-row">
-        <div class="ft-cb${done?' done':''}" onclick="toggleFixedTarget('${s.id}','${ft.id}')">${done?'✓':''}</div>
-        <div class="ft-text${done?' done':''}">${esc(ft.text)}</div>
-        <button class="btn btn-ghost btn-sm" onclick="deleteFixedTarget('${s.id}','${ft.id}')">×</button>
-      </div>`;}).join('')}
-    <div class="add-ft-row">
-      <input type="text" id="new-ft-${s.id}" placeholder="" style="flex:1;font-size:0.82rem"
-        onkeydown="if(event.key==='Enter')addFixedTarget('${s.id}')"/>
-      <button class="btn btn-sm btn-primary" onclick="addFixedTarget('${s.id}')">+</button>
+    ${goals.length ? goals.map(g=>{
+      const od=isOverdue(g.date)&&!g.done;
+      return `<div class="task-row">
+        <div class="task-cb${g.done?' done':''}" onclick="toggleTask('${g.id}')">${g.done?'✓':''}</div>
+        <div class="task-body">
+          <div class="task-text${g.done?' done':''}">${esc(g.text)}</div>
+          ${g.date?`<div class="task-subinfo" style="${od?'color:var(--red)':''}">Due ${fmtDate(g.date)}${od?' · Overdue':''}</div>`:''}
+        </div>
+        ${g.urgent&&!g.done?'<span class="badge badge-urgent">Urgent</span>':''}
+        ${g.done?'<span class="badge badge-done">Done</span>':''}
+        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteTask('${g.id}')" aria-label="Delete goal">×</button>
+      </div>`;
+    }).join('') : '<div class="subj-section-empty">No goals yet.</div>'}
+    <div class="add-goal-box">
+      <div class="add-goal-row">
+        <input type="text" id="new-goal-${s.id}" placeholder="" aria-label="New goal" style="flex:1;font-size:0.82rem"
+          onkeydown="if(event.key==='Enter')addGoal('${s.id}')"/>
+        <button type="button" class="btn btn-sm btn-primary" onclick="addGoal('${s.id}')" aria-label="Add goal">+</button>
+      </div>
+      <div class="add-goal-meta">
+        <input type="date" id="new-goal-date-${s.id}" class="add-goal-date" aria-label="Goal due date (optional)"/>
+        <button type="button" id="goal-urgent-${s.id}" class="goal-urgent-pill${goalUrgentMap[s.id]?' on':''}" onclick="toggleGoalUrgent('${s.id}')"><span class="dot"></span>Urgent</button>
+      </div>
     </div>
   </div>`;
 }
-function buildTargetSection(s,todayTargets,doneTargets,tod){
-  const visibleRows = todayTargets.filter(t=>!t.done);
+
+function buildTargetSection(s, todayTasks, doneTasks, tod){
+  const visibleRows = todayTasks.filter(t=>!t.done);
   return `<div class="target-section">
     <div class="daily-targets-header">
-      <span class="daily-targets-label">◆ Today's Targets</span>
-      <span style="font-size:0.66rem;color:var(--muted);font-family:'JetBrains Mono',monospace">${tod} · ${doneTargets}/${todayTargets.length}</span>
+      <span class="daily-targets-label">Tasks</span>
+      <span class="ft-count">${doneTasks}/${todayTasks.length}</span>
     </div>
     ${visibleRows.length?visibleRows.map(t=>`
       <div class="target-row${t.date<tod?' carried':''}">
@@ -2863,76 +3002,82 @@ function buildTargetSection(s,todayTargets,doneTargets,tod){
           ${t.date<tod?`<div class="target-subinfo">From ${fmtDate(t.date)}</div>`:''}
         </div>
         ${t.date<tod?'<span class="carried-badge">carried</span>':''}
-        <button class="btn btn-ghost btn-sm" onclick="deleteTarget('${s.id}','${t.id}')">×</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteTarget('${s.id}','${t.id}')" aria-label="Delete task">×</button>
       </div>`).join('')
-    :`<div style="padding:8px 1.2rem;font-size:0.78rem;color:var(--muted)">${todayTargets.length?'All done for today ✓':'No targets today.'}</div>`}
+    :`<div class="subj-section-empty">${todayTasks.length?'All tasks done today':'No tasks for today.'}</div>`}
     <div class="add-target-row">
-      <input type="text" id="new-target-${s.id}" placeholder="" style="flex:1;font-size:0.82rem"
+      <input type="text" id="new-task-${s.id}" placeholder="" aria-label="New task" style="flex:1;font-size:0.82rem"
         onkeydown="if(event.key==='Enter')addTarget('${s.id}')"/>
-      <button class="btn btn-sm btn-primary" onclick="addTarget('${s.id}')">+</button>
+      <button type="button" class="btn btn-sm btn-primary" onclick="addTarget('${s.id}')" aria-label="Add task">+</button>
     </div>
-  </div>`;
-}
-function buildTasksSection(tasks){
-  if(!tasks.length)return'';
-  return `<div class="tasks-section">
-    <div class="tasks-header"><span class="tasks-label">≣ Tasks</span></div>
-    ${tasks.map(t=>{const od=isOverdue(t.date)&&!t.done;
-      return`<div class="task-row">
-        <div class="task-cb${t.done?' done':''}" onclick="toggleTask('${t.id}')">${t.done?'✓':''}</div>
-        <div class="task-body">
-          <div class="task-text${t.done?' done':''}">${esc(t.text)}</div>
-          ${t.date?`<div class="task-subinfo" style="${od?'color:var(--red)':''}">Due ${fmtDate(t.date)}${od?' · Overdue':''}</div>`:''}
-        </div>
-        ${t.urgent&&!t.done?'<span class="badge badge-urgent">Urgent</span>':''}
-        ${t.done?'<span class="badge badge-done">Done</span>':''}
-        <button class="btn btn-ghost btn-sm" onclick="deleteTask('${t.id}')">×</button>
-      </div>`;}).join('')}
   </div>`;
 }
 
-// Thin wrapper so skills-area can reuse the same card HTML
+function buildFtSection(s, fts, ftDoneToday){
+  if(!fts.length && !shownFixedSubjs.has(s.id)) return '';
+  return `<div class="ft-section">
+    <div class="ft-header">
+      <span class="ft-label">Fixed daily</span>
+      <span class="ft-count">${ftDoneToday}/${fts.length}</span>
+    </div>
+    ${fts.map(ft=>{const done=isFTDone(s.id,ft.id);return`
+      <div class="ft-row">
+        <div class="ft-cb${done?' done':''}" onclick="toggleFixedTarget('${s.id}','${ft.id}')">${done?'✓':''}</div>
+        <div class="ft-text${done?' done':''}">${esc(ft.text)}</div>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteFixedTarget('${s.id}','${ft.id}')" aria-label="Delete fixed daily task">×</button>
+      </div>`;}).join('')}
+    <div class="add-ft-row">
+      <input type="text" id="new-ft-${s.id}" placeholder="" aria-label="New fixed daily task" style="flex:1;font-size:0.82rem"
+        onkeydown="if(event.key==='Enter')addFixedTarget('${s.id}')"/>
+      <button type="button" class="btn btn-sm btn-primary" onclick="addFixedTarget('${s.id}')" aria-label="Add fixed daily task">+</button>
+    </div>
+  </div>`;
+}
+
 function renderSubjCard(s, d, tod){
-  const tasks=d.tasks.filter(t=>t.subjectId===s.id);
-  const doneCount=tasks.filter(t=>t.done).length;
-  const pct=tasks.length?Math.round(doneCount/tasks.length*100):0;
-  const todayTargets=(d.targets[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
-  const doneTargets=todayTargets.filter(t=>t.done).length;
-  const fts=d.fixedTargets[s.id]||[];
+  const goals=(d.goals||[]).filter(g=>g.subjectId===s.id);
+  const doneGoals=goals.filter(g=>g.done).length;
+  const pct=goals.length?Math.round(doneGoals/goals.length*100):0;
+  const todayTasks=(d.tasks[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
+  const doneTasks=todayTasks.filter(t=>t.done).length;
+  const fts=d.fixedTasks[s.id]||[];
   const ftDoneToday=fts.filter(ft=>isFTDone(s.id,ft.id)).length;
-  const ftSection=buildFtSection(s,fts,ftDoneToday);
-  const targetSection=buildTargetSection(s,todayTargets,doneTargets,tod);
-  const tasksSection=buildTasksSection(tasks);
-  // Last session info
-  const sessions=(d.sessions||[]).filter(ss=>ss.subjectId===s.id).sort((a,b)=>b.date>a.date?1:b.date<a.date?-1:0);
-  const lastSess=sessions[0];
-  let lastSessText='Never';
-  if(lastSess){const du=daysUntil(lastSess.date);if(du===0)lastSessText='Today';else if(du===-1)lastSessText='Yesterday';else if(du!==null&&du<0)lastSessText=Math.abs(du)+'d ago';else lastSessText=fmtDate(lastSess.date);}
-  // Today target progress
-  const totalToday=fts.length+todayTargets.length;
-  const doneAllToday=ftDoneToday+doneTargets;
-  const todayPct=totalToday>0?Math.round(doneAllToday/totalToday*100):null;
-  const todayColor=todayPct===null?'var(--muted)':todayPct===100?'var(--green)':todayPct>=50?'var(--amber)':'var(--accent)';
-  return `<div class="subj-card${s.type==='skill'?' skill-card':''}" id="sc-${s.id}">
+  const openTasks = (todayTasks.length - doneTasks) + (fts.length - ftDoneToday);
+  const openGoals = goals.length - doneGoals;
+  const isSkill = s.type === 'skill';
+
+  const metaParts = [];
+  if(openGoals > 0) metaParts.push(openGoals + 'g');
+  if(openTasks > 0) metaParts.push(openTasks + 't');
+  const metaTxt = metaParts.join(' · ');
+
+  const goalsHtml = buildGoalsSection(s, goals);
+  const tasksHtml = buildTargetSection(s, todayTasks, doneTasks, tod);
+  const ftHtml = buildFtSection(s, fts, ftDoneToday);
+
+  return `<div class="subj-card${isSkill?' skill-card':''}" id="sc-${s.id}">
     <div class="subj-header" onclick="toggleSubjCard('${s.id}')">
       <div class="subj-dot" style="background:${s.color}"></div>
       <span class="subj-name">${esc(s.name)}</span>
+      ${metaTxt ? `<span class="subj-quiet-meta" title="${openGoals} open goals, ${openTasks} open tasks">${metaTxt}</span>` : ''}
+      <div class="subj-menu-wrap">
+        <button type="button" class="subj-menu-btn" id="subj-menu-btn-${s.id}" aria-label="${esc(s.name)} actions" aria-expanded="false" onclick="toggleSubjCornerMenu('${s.id}',event)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
+        </button>
+        <div class="subj-corner-menu" id="subj-menu-${s.id}" role="menu">
+          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','goal',event)">Add goal</button>
+          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','task',event)">Add task</button>
+          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','event',event)">Add event</button>
+          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','fixed',event)">Fixed daily task</button>
+          <div class="subj-menu-sep"></div>
+          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','complete',event)">${isSkill?'Complete skill':'Complete course'}</button>
+          <button type="button" class="subj-menu-item danger" role="menuitem" onclick="subjMenuAction('${s.id}','delete',event)">${isSkill?'Delete skill':'Delete subject'}</button>
+        </div>
+      </div>
       <span class="subj-chevron">▼</span>
     </div>
     <div class="subj-progress"><div class="subj-progress-fill" style="width:${pct}%;background:${s.color}"></div></div>
-    <div class="subj-card-info">
-      <div class="subj-card-stats">
-        ${totalToday>0?`<div class="subj-stat"><div class="subj-stat-dot" style="background:${todayColor}"></div><div class="subj-stat-val" style="color:${todayColor}">${doneAllToday}/${totalToday}</div><div class="subj-stat-label">today</div></div>`:''}
-        ${tasks.length>0?`<div class="subj-stat"><div class="subj-stat-dot" style="background:var(--muted)"></div><div class="subj-stat-val">${doneCount}/${tasks.length}</div><div class="subj-stat-label">tasks</div></div>`:''}
-        ${pct>0?`<div class="subj-stat"><div class="subj-stat-val" style="color:var(--muted)">${pct}%</div></div>`:''}
-      </div>
-      <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
-        <div class="subj-last-session">${lastSessText}</div>
-        <button class="btn btn-ghost btn-sm" title="${s.type==='skill'?'Complete skill':'Complete course'}" onclick="event.stopPropagation();completeSubject('${s.id}')" style="color:var(--green)">◇</button>
-        <button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();deleteSubject('${s.id}')">×</button>
-      </div>
-    </div>
-    <div class="subj-tasks">${ftSection}${targetSection}${tasksSection}</div>
+    <div class="subj-tasks">${goalsHtml}${tasksHtml}${ftHtml}</div>
   </div>`;
 }
 
@@ -2959,7 +3104,7 @@ function buildDayMap(){
   });
 
   const todayStrForItems = today();
-  Object.entries(d.targets||{}).forEach(([sid,tgts])=>{
+  Object.entries(d.tasks||{}).forEach(([sid,tgts])=>{
     (tgts||[]).forEach(t=>{
       if(!t.date) return;
       // Always counts on its due date — this never moves, so "3 targets
@@ -2992,7 +3137,7 @@ function buildDayMap(){
   // Fixed daily targets: count as "scheduled" for every day from subject creation to today
   const todayStr = today();
   d.subjects.forEach(s=>{
-    const fts = d.fixedTargets[s.id]||[];
+    const fts = d.fixedTasks[s.id]||[];
     if(!fts.length) return;
     const from = s.createdDate || todayStr;
     let cur = new Date(from+'T00:00:00');
@@ -3001,7 +3146,7 @@ function buildDayMap(){
     while(cur <= end){
       const ds = dateStr(cur);
       const c = cell(ds);
-      const ftd = ((d.fixedTargetDone||{})[ds]||{})[s.id]||{};
+      const ftd = ((d.fixedTaskDone||{})[ds]||{})[s.id]||{};
       fts.forEach(ft=>{
         c.fixedTotal++;
         if(ftd[ft.id]){ c.fixedDone++; c.subjects.add(s.id); }
@@ -3010,7 +3155,7 @@ function buildDayMap(){
     }
   });
 
-  (d.tasks||[]).forEach(t=>{
+  (d.goals||[]).forEach(t=>{
     if(!t.date) return;
     const dueCell = cell(t.date);
     dueCell.tasksTotal++;
@@ -3245,8 +3390,8 @@ function renderAnalyticsStats(){
     <div class="an-group">
       <div class="an-group-label">Performance</div>
       <div class="an-group-grid">
-        ${tile('Targets Completed', totalTargetsDone+'<span style="font-size:0.62em;font-weight:500;color:var(--muted)">/'+totalTargetsAll+'</span>', completionPct!==null?completionPct+'% completion':'no targets yet', completionPct===100?'is-positive':'', 'is-hero')}
-        ${tile('Daily Avg Targets', dailyAvgTargets.toFixed(1), 'done per day', '', 'is-secondary')}
+        ${tile('Tasks Completed', totalTargetsDone+'<span style="font-size:0.62em;font-weight:500;color:var(--muted)">/'+totalTargetsAll+'</span>', completionPct!==null?completionPct+'% completion':'no tasks yet', completionPct===100?'is-positive':'', 'is-hero')}
+        ${tile('Daily Avg Tasks', dailyAvgTargets.toFixed(1), 'done per day', '', 'is-secondary')}
         ${tile('Monthly Change', monthDeltaTxt, fmtHoursShort(thisMonthSecs)+' this month', monthDeltaCls, 'is-secondary')}
       </div>
     </div>`;
@@ -3609,7 +3754,7 @@ function renderCal(){
     // if it's still unresolved — on TODAY's cell specifically, so you can
     // see what's currently outstanding without every intervening day
     // between the due date and today being cluttered with the same item.
-    const dayTasks = d.tasks.filter(t => {
+    const dayTasks = (d.goals||[]).filter(t => {
       if(!t.date) return false;
       if(t.date === ds) return true;
       if(t.done) return (t.doneDate||t.date) === ds;
@@ -3617,7 +3762,7 @@ function renderCal(){
     }).map(t => ({ ...t, _doneOnThisDay: t.done && (t.doneDate||t.date)===ds }));
     const dayEvents = (d.events || []).filter(e => e.date === ds);
     const dayTargets = [];
-    Object.values(d.targets || {}).forEach(tgts => {
+    Object.values(d.tasks || {}).forEach(tgts => {
       tgts.forEach(t => {
         if(!t.date) return;
         let onThisDay;
@@ -3734,7 +3879,7 @@ window.openCalDay = function(ds){
   const [y,m,day] = ds.split('-');
   const label = MONTHS[+m-1] + ' ' + (+day) + ', ' + y;
   const dayEvents = (d.events||[]).filter(e=>e.date===ds);
-  const dayTasks = d.tasks.filter(t=>{
+  const dayTasks = (d.goals||[]).filter(t=>{
     if(!t.date) return false;
     if(t.date === ds) return true;
     if(t.done) return (t.doneDate||t.date) === ds;
@@ -3748,7 +3893,7 @@ window.openCalDay = function(ds){
   // actually finished (doneDate).
   const targetsBySubj = {};
   d.subjects.forEach(s=>{
-    const tgts = (d.targets[s.id]||[]).filter(t=>{
+    const tgts = (d.tasks[s.id]||[]).filter(t=>{
       if(!t.date) return false;
       if(t.date === ds) return true;
       if(t.done) return (t.doneDate||t.date) === ds;
@@ -3759,9 +3904,9 @@ window.openCalDay = function(ds){
   // Fixed targets completed that day
   const ftBySubj = {};
   d.subjects.forEach(s=>{
-    const fts = d.fixedTargets[s.id]||[];
+    const fts = d.fixedTasks[s.id]||[];
     if(!fts.length) return;
-    const ftd = ((d.fixedTargetDone||{})[ds]||{})[s.id]||{};
+    const ftd = ((d.fixedTaskDone||{})[ds]||{})[s.id]||{};
     ftBySubj[s.id] = {subj:s, fts, ftd};
   });
   const tasksBySubj = {};
@@ -3793,7 +3938,7 @@ window.openCalDay = function(ds){
     <div class="cdm-summary-grid">
       <div class="cdm-summary-cell"><div class="cdm-summary-val">${totalSecs>0?fmtDuration(totalSecs):'—'}</div><div class="cdm-summary-lbl">Study Time</div></div>
       <div class="cdm-summary-cell"><div class="cdm-summary-val">${sessionCount}</div><div class="cdm-summary-lbl">Sessions</div></div>
-      <div class="cdm-summary-cell"><div class="cdm-summary-val${targetsAllDone?' is-positive':''}">${targetsDoneCount}<span style="font-size:0.6em;color:var(--muted)">/${targetsTotalCount}</span></div><div class="cdm-summary-lbl">Targets Done</div></div>
+      <div class="cdm-summary-cell"><div class="cdm-summary-val${targetsAllDone?' is-positive':''}">${targetsDoneCount}<span style="font-size:0.6em;color:var(--muted)">/${targetsTotalCount}</span></div><div class="cdm-summary-lbl">Tasks Done</div></div>
       <div class="cdm-summary-cell"><div class="cdm-summary-val${fixedAllDone?' is-positive':''}">${fixedDoneCount}<span style="font-size:0.6em;color:var(--muted)">/${fixedTotalCount}</span></div><div class="cdm-summary-lbl">Fixed Habits</div></div>
     </div>
     ${subjectNamesStudied.length?`<div class="cdm-subj-chips">${subjectNamesStudied.map(s=>`<span class="cdm-subj-chip" style="color:${s.color};background:${s.color}1a;border-color:${s.color}40">${esc(s.name)}</span>`).join('')}</div>`:''}
@@ -3842,7 +3987,7 @@ window.openCalDay = function(ds){
   }
 
   if(Object.keys(tasksBySubj).length){
-    body += `<div class="cdm-section-label" style="color:var(--cyan);margin-top:10px">≣ Tasks by Subject</div>`;
+    body += `<div class="cdm-section-label" style="color:var(--cyan);margin-top:10px">Goals by Subject</div>`;
     Object.entries(tasksBySubj).forEach(([sid,tasks])=>{
       const s=d.subjects.find(s=>s.id===sid);
       if(s) body+=`<div class="cdm-subj-header" style="color:${s.color}">${esc(s.name)}</div>`;
@@ -3855,7 +4000,7 @@ window.openCalDay = function(ds){
   }
 
   if(Object.keys(targetsBySubj).length){
-    body += `<div class="cdm-section-label" style="color:var(--orange);margin-top:10px">◆ Daily Targets</div>`;
+    body += `<div class="cdm-section-label" style="color:var(--orange);margin-top:10px">Daily Tasks</div>`;
     Object.values(targetsBySubj).forEach(({subj,tgts})=>{
       body+=`<div class="cdm-subj-header" style="color:${subj.color}">${esc(subj.name)}</div>`;
       body+=tgts.map(t=>`<div class="cdm-row cdm-indent"><span class="cdm-cb ${t._doneOnThisDay?'done':''}">${t._doneOnThisDay?'✓':'○'}</span><span class="cdm-text ${t._doneOnThisDay?'done':''}">${esc(t.text)}${t.date!==ds&&!t._doneOnThisDay?' <span class="cdm-badge carried">carried</span>':''}</span></div>`).join('');
@@ -3988,7 +4133,7 @@ function buildHmMap(year, filter, typeFilter){
   // happened), and — if still unresolved — additionally shows as carried
   // on today's cell only (never duplicated across every day in between).
   if(wantTargets){
-    Object.entries(d.targets || {}).forEach(([sid, tgts]) => {
+    Object.entries(d.tasks || {}).forEach(([sid, tgts]) => {
       if(subjectIds && !subjectIds.has(sid)) return;
       tgts.forEach(t => {
         if(!t.date) return;
@@ -4020,7 +4165,7 @@ function buildHmMap(year, filter, typeFilter){
   if(wantFixed){
     d.subjects.forEach(s => {
       if(subjectIds && !subjectIds.has(s.id)) return;
-      const fts = d.fixedTargets[s.id] || [];
+      const fts = d.fixedTasks[s.id] || [];
       if(!fts.length) return;
       const subjCreated = s.createdDate || yearStr+'-01-01';
       const fromStr = subjCreated > yearStr+'-01-01' ? subjCreated : yearStr+'-01-01';
@@ -4032,7 +4177,7 @@ function buildHmMap(year, filter, typeFilter){
         const ds = dateStr(cur);
         if(inRange(ds)){
           const e = getOrCreate(ds);
-          const ftd = ((d.fixedTargetDone||{})[ds]||{})[s.id]||{};
+          const ftd = ((d.fixedTaskDone||{})[ds]||{})[s.id]||{};
           fts.forEach(ft => {
             e.fixedTotal++;
             if(ftd[ft.id]){ e.fixedDone++; e.score += 2; }
@@ -4151,7 +4296,7 @@ function renderYearHeatmap(year){
     const lines = [label];
     if(e.sessionSecs > 0) lines.push(`Study time: ${fmtDuration(e.sessionSecs)}`);
     if(e.sessions > 0) lines.push(`Sessions: ${e.sessions}`);
-    if(e.targets > 0) lines.push(`Targets: ${e.done}/${e.targets} done`);
+    if(e.targets > 0) lines.push(`Tasks: ${e.done}/${e.targets} done`);
     if(e.fixedTotal > 0) lines.push(`Fixed habits: ${e.fixedDone}/${e.fixedTotal} done`);
     if(subjectNames) lines.push(`Subjects: ${subjectNames}`);
     return lines.join('\n');
@@ -4327,7 +4472,7 @@ function renderRecordCycleBar(){
       <button type="button" class="rec-cycle-btn${mode==='all'?' active':''}" onclick="setRecordCycleMode('all')">All history</button>
       <button type="button" class="rec-cycle-btn${mode==='semester'?' active':''}" onclick="startFreshRecordCycle()">From semester start</button>
     </div>` : ''}
-    <button type="button" class="btn btn-sm" onclick="openConfigureSemesterModal()">${active ? 'Configure dates' : 'Set semester dates'}</button>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="switchTab('logbook');setNavActive('logbook');setMobNavActive('logbook');logbookView='academics';renderLogbook()">Manage in Logbook →</button>
   </div>`;
 }
 
@@ -4476,15 +4621,13 @@ function computeInactivityDays(){
   // that was scheduled days ago but checked off today correctly counts as
   // today's progress. Falls back to the scheduled date for legacy records
   // saved before doneDate tracking existed.
-  Object.values(d.targets||{}).forEach(tgts=>tgts.forEach(t=>{ if(t.done) activityDates.add(t.doneDate || t.date); }));
-  // Completed fixed habits (by date key in fixedTargetDone)
-  Object.entries(d.fixedTargetDone||{}).forEach(([ds,bySubj])=>{
+  Object.values(d.tasks||{}).forEach(tgts=>tgts.forEach(t=>{ if(t.done) activityDates.add(t.doneDate || t.date); }));
+  Object.entries(d.fixedTaskDone||{}).forEach(([ds,bySubj])=>{
     let anyDone = false;
     Object.values(bySubj).forEach(ftd=>{ Object.values(ftd).forEach(v=>{ if(v) anyDone=true; }); });
     if(anyDone) activityDates.add(ds);
   });
-  // Done tasks (by doneDate)
-  (d.tasks||[]).filter(t=>t.done&&t.doneDate).forEach(t=>activityDates.add(t.doneDate));
+  (d.goals||[]).filter(g=>g.done&&g.doneDate).forEach(g=>activityDates.add(g.doneDate));
   if(!activityDates.size) return null; // no data yet
   // Find the most recent activity date
   const sortedDates = [...activityDates].sort();
@@ -4513,7 +4656,7 @@ function renderDashboardHero(){
   const { pendingTargets, doneToday, totalTargetsToday, overdueTargets } = computeTodayTargetStats();
   const subjects = d.subjects||[];
   const upcomingEvents = (d.events||[]).filter(e=>!e.done&&e.date&&daysUntil(e.date)!==null&&daysUntil(e.date)>=0&&daysUntil(e.date)<=7);
-  const urgentTasks = (d.tasks||[]).filter(x=>x.urgent&&!x.done);
+  const urgentTasks = (d.goals||[]).filter(x=>x.urgent&&!x.done);
 
   // 7-day study duration (general momentum, not just today)
   const dt7 = new Date(tod+'T00:00:00'); dt7.setDate(dt7.getDate()-6);
@@ -4522,12 +4665,11 @@ function renderDashboardHero(){
   const hrs7 = secs7 > 0 ? (secs7 >= 3600 ? (Math.round(secs7/360)/10)+'h' : Math.round(secs7/60)+'m') : '0m';
 
   const metaParts = [];
-  if(activeSem) metaParts.push(esc(activeSem.label));
   metaParts.push(`${subjects.length} subject${subjects.length===1?'':'s'}`);
-  if(upcomingEvents.length) metaParts.push(`${upcomingEvents.length} upcoming`);
+  if(upcomingEvents.length) metaParts.push(`${upcomingEvents.length} upcoming event${upcomingEvents.length===1?'':'s'}`);
 
   const overdueHtml = overdueTargets.length > 0 ? `<div class="ov-overdue-list">
-    <div class="ov-overdue-head">${overdueTargets.length} overdue target${overdueTargets.length===1?'':'s'}</div>
+    <div class="ov-overdue-head">${overdueTargets.length} overdue task${overdueTargets.length===1?'':'s'}</div>
     ${overdueTargets.slice(0,4).map(item=>`<div class="ov-overdue-item">
       <span class="ov-overdue-dot" style="background:${item.color}"></span>
       <span class="ov-overdue-name">${esc(item.text)}</span>
@@ -4536,7 +4678,7 @@ function renderDashboardHero(){
   </div>` : '';
 
   const noteHtml = urgentTasks.length > 0
-    ? `<div class="ov-note-strip"><span>${urgentTasks.length} task${urgentTasks.length===1?'':'s'} marked urgent</span></div>`
+    ? `<div class="ov-note-strip"><span>${urgentTasks.length} goal${urgentTasks.length===1?'':'s'} marked urgent</span></div>`
     : '';
 
   el.innerHTML = `<div class="ov-hero">
@@ -4550,7 +4692,7 @@ function renderDashboardHero(){
 
     <div class="ov-metrics">
       <div class="ov-metric">
-        <span class="ov-metric-label">Open targets</span>
+        <span class="ov-metric-label">Open tasks</span>
         <span class="ov-metric-val">${pendingTargets}</span>
         <span class="ov-metric-note">${overdueTargets.length>0?overdueTargets.length+' overdue':'Across all subjects'}</span>
       </div>
@@ -4576,68 +4718,7 @@ function renderDashboardHero(){
 }
 
 // ── SEMESTER SIDE CARD ─────────────────────────────────────────
-function renderSemesterSideCard(){
-  const el = document.getElementById('semester-side-card');
-  if(!el) return;
-  const d = load();
-  const sems = d.semesters||[];
-  const activeSem = sems.find(s=>s.status==='active');
-  const completedCount = sems.filter(s=>s.status==='completed').length;
-  const acadSubjects = (d.subjects||[]).filter(s=>s.type!=='skill');
-
-  if(!activeSem){
-    el.innerHTML = `<div class="side-card">
-      <div class="side-card-title">Semester</div>
-      <div style="font-size:0.84rem;color:var(--muted);margin-bottom:12px">No active semester configured.</div>
-      <button type="button" class="btn btn-sm" style="width:100%" onclick="openConfigureSemesterModal()">Configure semester</button>
-    </div>`;
-    return;
-  }
-
-  const nowLocalMidnight = new Date(); nowLocalMidnight.setHours(0,0,0,0);
-  const daysRunning = activeSem.actualStartDate ? Math.max(0,Math.round((nowLocalMidnight-new Date(activeSem.actualStartDate+'T00:00:00'))/(1000*60*60*24))) : 0;
-
-  let pct=0, daysLeft=null, totalDays=null;
-  if(activeSem.actualStartDate && activeSem.plannedEndDate){
-    totalDays=Math.round((new Date(activeSem.plannedEndDate)-new Date(activeSem.actualStartDate))/(1000*60*60*24));
-    daysLeft=Math.max(0,daysUntil(activeSem.plannedEndDate));
-    pct=totalDays>0?Math.min(100,Math.round((daysRunning/totalDays)*100)):0;
-  }
-  const semSubjCount = acadSubjects.filter(s=>s.semesterId===activeSem.id).length;
-
-  el.innerHTML = `<div class="side-card">
-    <div class="side-card-title">
-      Semester
-      <button class="side-card-title-action" onclick="switchTab('logbook');setNavActive('logbook');logbookView='academics';renderLogbook()">Manage →</button>
-    </div>
-    <div class="sem-status-row">
-      <div class="sem-status-name">${esc(activeSem.label)}</div>
-      <div class="sem-status-chip">Active</div>
-    </div>
-    <div class="sem-date-row">
-      <span>${activeSem.actualStartDate?fmtDate(activeSem.actualStartDate):'—'}</span>
-      <span style="color:var(--muted)">→</span>
-      <span>${activeSem.plannedEndDate?fmtDate(activeSem.plannedEndDate):'Open-ended'}</span>
-    </div>
-    ${totalDays?`<div class="sem-progress-track">
-      <div class="sem-progress-fill" style="width:${pct}%"></div>
-    </div>
-    <div style="font-size:0.59rem;color:var(--muted);display:flex;justify-content:space-between;font-family:'JetBrains Mono',monospace;margin-top:2px;margin-bottom:var(--s3)">
-      <span>${pct}% through</span><span>${daysLeft}d left</span>
-    </div>`:`<div style="margin-bottom:var(--s3)"></div>`}
-    <div class="sem-meta-row">
-      <div class="sem-meta-item"><div class="sem-meta-val">${daysRunning}</div><div class="sem-meta-lbl">Days in</div></div>
-      <div class="sem-meta-item"><div class="sem-meta-val">${semSubjCount}</div><div class="sem-meta-lbl">Subjects</div></div>
-      <div class="sem-meta-item"><div class="sem-meta-val">${completedCount}</div><div class="sem-meta-lbl">Prev</div></div>
-    </div>
-    <div style="margin-top:var(--s3);padding-top:var(--s3);border-top:1px solid var(--border)">
-      <div style="display:flex;gap:8px">
-      <button type="button" class="btn btn-sm" style="flex:1" onclick="openConfigureSemesterModal()">Edit dates</button>
-      <button type="button" class="btn btn-sm" style="flex:1" onclick="completeSemester('${activeSem.id}')">Complete</button>
-    </div>
-    </div>
-  </div>`;
-}
+function renderSemesterSideCard(){ const el=document.getElementById('semester-side-card'); if(el) el.innerHTML=''; }
 
 // ── TODAY'S PROGRESS CARD ─────────────────────────────────────
 function renderTodayProgressCard(){
@@ -4648,10 +4729,10 @@ function renderTodayProgressCard(){
   if(!subjects.length){ el.innerHTML=''; return; }
 
   const rows = subjects.map(s=>{
-    const fts = d.fixedTargets[s.id]||[];
-    const ftd_today = ((d.fixedTargetDone||{})[tod]||{})[s.id]||{};
+    const fts = d.fixedTasks[s.id]||[];
+    const ftd_today = ((d.fixedTaskDone||{})[tod]||{})[s.id]||{};
     const ftDone = fts.filter(ft=>ftd_today[ft.id]).length;
-    const todayT = (d.targets[s.id]||[]).filter(t=>
+    const todayT = (d.tasks[s.id]||[]).filter(t=>
       t.done ? (t.doneDate||t.date)===tod : t.date<=tod
     );
     const todayTDone = todayT.filter(t=>t.done).length;
@@ -4671,7 +4752,7 @@ function renderTodayProgressCard(){
     <div class="side-card-title">Today's Progress</div>
     <div style="display:flex;align-items:baseline;gap:7px;margin-bottom:var(--s2)">
       <div style="font-size:1.5rem;font-weight:800;font-family:'JetBrains Mono',monospace;letter-spacing:-0.04em;color:${overallPct===100?'var(--green)':'var(--text)'}">${overallPct}<span style="font-size:0.78rem;font-weight:500;color:var(--muted)">%</span></div>
-      <div style="font-size:0.65rem;color:var(--muted)">${doneAll}/${totalAll} targets</div>
+      <div style="font-size:0.65rem;color:var(--muted)">${doneAll}/${totalAll} tasks</div>
     </div>
     <div class="today-prog-track" style="margin-bottom:var(--s3)">
       <div class="today-prog-fill" style="width:${overallPct}%;background:${fillColor}"></div>
@@ -4698,21 +4779,21 @@ function renderMobileTargetsPage(){
 
   const items = [];
   d.subjects.forEach(s=>{
-    const ftd = ((d.fixedTargetDone||{})[tod]||{})[s.id]||{};
-    (d.fixedTargets[s.id]||[]).forEach(ft=>{
+    const ftd = ((d.fixedTaskDone||{})[tod]||{})[s.id]||{};
+    (d.fixedTasks[s.id]||[]).forEach(ft=>{
       if(!ftd[ft.id]) items.push({kind:'ft', subjId:s.id, itemId:ft.id, text:ft.text, color:s.color, subjName:s.name, overdue:false});
     });
-    (d.targets[s.id]||[]).forEach(t=>{
+    (d.tasks[s.id]||[]).forEach(t=>{
       if(!t.done && t.date<=tod) items.push({kind:'t', subjId:s.id, itemId:t.id, text:t.text, color:s.color, subjName:s.name, overdue:t.date<tod});
     });
   });
   items.sort((a,b)=>(b.overdue?1:0)-(a.overdue?1:0));
 
-  const tasks = (d.tasks||[]).filter(t=>!t.done);
+  const tasks = (d.goals||[]).filter(t=>!t.done);
 
   let html = `<div class="mob-settings-wrap">
     <div class="mob-card">
-      <div class="mob-card-label">Pending Targets <span class="mob-card-count">${items.length}</span></div>
+      <div class="mob-card-label">Pending Tasks <span class="mob-card-count">${items.length}</span></div>
       ${items.length ? items.map(it=>`
         <div class="mob-target-row" onclick="${it.kind==='ft'?`toggleFixedTarget('${it.subjId}','${it.itemId}')`:`toggleTarget('${it.subjId}','${it.itemId}')`}">
           <div class="mob-target-cb"></div>
@@ -4720,17 +4801,17 @@ function renderMobileTargetsPage(){
             <div class="mob-target-text">${esc(it.text)}</div>
             <div class="mob-target-subj" style="color:${it.color}">${esc(it.subjName)}${it.overdue?' · overdue':''}</div>
           </div>
-        </div>`).join('') : '<div class="mob-empty-row">All targets completed!</div>'}
+        </div>`).join('') : '<div class="mob-empty-row">All tasks completed!</div>'}
     </div>
 
     <div class="mob-card">
-      <div class="mob-card-label">Tasks <span class="mob-card-count">${tasks.length}</span></div>
+      <div class="mob-card-label">Goals <span class="mob-card-count">${tasks.length}</span></div>
       ${tasks.length ? tasks.map(t=>`
         <div class="mob-target-row" onclick="toggleTask('${t.id}')">
           <div class="mob-target-cb"></div>
           <div class="mob-target-body">
             <div class="mob-target-text">${esc(t.text)}</div>
-            <div class="mob-target-subj" style="color:var(--muted)">${t.urgent?'⚠ Urgent · ':''}Task</div>
+            <div class="mob-target-subj" style="color:var(--muted)">${t.urgent?'Urgent · ':''}Goal</div>
           </div>
         </div>`).join('') : '<div class="mob-empty-row">No active tasks</div>'}
     </div>
@@ -4873,159 +4954,25 @@ function renderMobileDashboard(){
   const el = document.getElementById('mobile-dashboard');
   if(!el) return;
   const d = load();
-  const tod = today();
-  const { doneToday, totalTargetsToday } = computeTodayTargetStats();
-
-  // ── Card: Today's Progress ──
-  const pct = totalTargetsToday>0 ? Math.round(doneToday/totalTargetsToday*100) : 0;
-  const progressCard = `
-    <div class="mob-card">
-      <div class="mob-card-label">Today's Progress</div>
-      <div class="mob-progress-row">
-        <div class="mob-progress-num">${doneToday}<span class="mob-progress-den">/${totalTargetsToday}</span></div>
-        <div class="mob-progress-pct" style="color:${pct===100&&totalTargetsToday>0?'var(--green)':'var(--accent)'}">${pct}%</div>
-      </div>
-      <div class="mob-progress-track"><div class="mob-progress-fill" style="width:${pct}%;background:${pct===100&&totalTargetsToday>0?'var(--green)':'var(--accent)'}"></div></div>
-    </div>`;
-
-  // ── Card: Active Session ──
   const sess = d.activeSession;
-  let sessionCard;
   if(sess){
     const elapsed = getActiveSessionElapsedSecs(sess);
     const running = isActiveSessionRunning(sess);
-    sessionCard = `
-      <div class="mob-card">
-        <div class="mob-card-label">Active Session</div>
-        <div class="mob-session-row">
-          <div class="mob-session-dot${running?' running':''}" style="background:${sess.subjectColor}"></div>
-          <div class="mob-session-subj">${esc(sess.subjectName)}</div>
-          <div class="mob-session-timer" id="mob-sess-timer">${fmtDuration(elapsed)}</div>
-        </div>
-        <div class="mob-session-actions">
-          <button class="mob-btn" onclick="${running?'pauseSession':'resumeSession'}()">${running?'⏸ Pause':'▶ Resume'}</button>
-          <button class="mob-btn mob-btn-primary" onclick="switchTab('session');setMobNavActive('session')">Open Session</button>
-        </div>
-      </div>`;
+    el.innerHTML = `<div class="mob-card">
+      <div class="mob-card-label">Active Session</div>
+      <div class="mob-session-row">
+        <div class="mob-session-dot${running?' running':''}" style="background:${sess.subjectColor}"></div>
+        <div class="mob-session-subj">${esc(sess.subjectName)}</div>
+        <div class="mob-session-timer" id="mob-sess-timer">${fmtDuration(elapsed)}</div>
+      </div>
+      <div class="mob-session-actions">
+        <button class="mob-btn" onclick="${running?'pauseSession':'resumeSession'}()">${running?'Pause':'Resume'}</button>
+        <button class="mob-btn mob-btn-primary" onclick="switchTab('session');setMobNavActive('session')">Open Focus</button>
+      </div>
+    </div>`;
   } else {
-    sessionCard = `
-      <div class="mob-card">
-        <div class="mob-card-label">Active Session</div>
-        <div class="mob-empty-row">No session running</div>
-        <button class="mob-btn mob-btn-primary" style="width:100%" onclick="switchTab('session');setMobNavActive('session')">▶ Start a Session</button>
-      </div>`;
+    el.innerHTML = '';
   }
-
-  // ── Card: Pending Targets (flat, actionable, across all subjects) ──
-  const items = [];
-  d.subjects.forEach(s=>{
-    const ftd = ((d.fixedTargetDone||{})[tod]||{})[s.id]||{};
-    (d.fixedTargets[s.id]||[]).forEach(ft=>{
-      if(!ftd[ft.id]) items.push({kind:'ft', subjId:s.id, itemId:ft.id, text:ft.text, color:s.color, subjName:s.name, overdue:false});
-    });
-    (d.targets[s.id]||[]).forEach(t=>{
-      if(!t.done && t.date<=tod) items.push({kind:'t', subjId:s.id, itemId:t.id, text:t.text, color:s.color, subjName:s.name, overdue:t.date<tod});
-    });
-  });
-  items.sort((a,b)=>(b.overdue?1:0)-(a.overdue?1:0));
-  const MAX_SHOWN = 6;
-  const shown = mobExpandTargets ? items : items.slice(0, MAX_SHOWN);
-  const overflow = items.length - shown.length;
-  const moreBtnHtml = !mobExpandTargets && overflow > 0 
-    ? `<div class="mob-card-more" onclick="toggleMobExpandTargets()" style="cursor:pointer;user-select:none">+${overflow} more</div>` 
-    : mobExpandTargets && items.length > MAX_SHOWN 
-    ? `<div class="mob-card-more" onclick="toggleMobExpandTargets()" style="cursor:pointer;user-select:none">▲ Show less</div>` 
-    : '';
-
-  const targetsCard = `
-    <div class="mob-card">
-      <div class="mob-card-label">Pending Targets<span class="mob-card-count">${items.length}</span></div>
-      ${shown.length ? shown.map(it=>`
-        <div class="mob-target-row" onclick="${it.kind==='ft'?`toggleFixedTarget('${it.subjId}','${it.itemId}')`:`toggleTarget('${it.subjId}','${it.itemId}')`}">
-          <div class="mob-target-cb"></div>
-          <div class="mob-target-body">
-            <div class="mob-target-text">${esc(it.text)}</div>
-            <div class="mob-target-subj" style="color:${it.color}">${esc(it.subjName)}${it.overdue?' · overdue':''}</div>
-          </div>
-        </div>`).join('') : '<div class="mob-empty-row">Nothing pending — nice work</div>'}
-      ${moreBtnHtml}
-    </div>`;
-
-  // ── Card: Upcoming Events & Deadlines ──
-  const allEvents = (d.events||[]).filter(e=>!e.done).sort((a,b)=>{
-    const da = a.date || '9999-99-99';
-    const db = b.date || '9999-99-99';
-    return da.localeCompare(db);
-  });
-
-  const eventRowsHtml = allEvents.length ? allEvents.map(e => {
-    const subj = d.subjects.find(s=>s.id===e.subjectId);
-    const subjName = subj ? subj.name : 'General';
-    const subjColor = subj ? subj.color : 'var(--accent)';
-    const du = e.date ? daysUntil(e.date) : null;
-
-    let urgencyBadge = '';
-    let urgencyColor = 'var(--muted)';
-    let daysText = '';
-
-    if (du === null) {
-      daysText = 'No date set';
-      urgencyBadge = 'EVENT';
-    } else if (du < 0) {
-      const daysAgo = Math.abs(du);
-      daysText = `${daysAgo} day${daysAgo>1?'s':''} overdue (${fmtDate(e.date)})`;
-      urgencyBadge = '⚠ OVERDUE';
-      urgencyColor = 'var(--amber)';
-    } else if (du === 0) {
-      daysText = `Due TODAY (${fmtDate(e.date)})`;
-      urgencyBadge = '★ TODAY';
-      urgencyColor = 'var(--green)';
-    } else if (du === 1) {
-      daysText = `Due Tomorrow (1 day away · ${fmtDate(e.date)})`;
-      urgencyBadge = '⏱ TOMORROW';
-      urgencyColor = 'var(--accent)';
-    } else {
-      daysText = `Due in ${du} days (${fmtDate(e.date)})`;
-      urgencyBadge = `In ${du}d`;
-      urgencyColor = 'var(--muted)';
-    }
-
-    return `
-      <div class="mob-target-row" 
-           onpointerdown="handleEventTouchStart(event, '${e.id}')"
-           onpointerup="handleEventTouchEnd(event, '${e.id}')"
-           onpointerleave="handleEventTouchMove()"
-           onpointercancel="handleEventTouchMove()"
-           style="cursor:pointer;user-select:none"
-           title="Tap to mark done, press & hold to edit/delete">
-        <div class="mob-target-cb${e.done?' checked':''}" style="${e.done?'background:var(--green);border-color:var(--green)':''}"></div>
-        <div class="mob-target-body">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <div class="mob-target-text">${esc(e.text)}</div>
-            <div style="font-size:0.65rem;font-weight:700;color:${urgencyColor};background:var(--surface2);padding:2px 7px;border-radius:4px;white-space:nowrap">${urgencyBadge}</div>
-          </div>
-          <div class="mob-target-subj" style="color:${subjColor};margin-top:2px">${esc(subjName)} · ${daysText}</div>
-        </div>
-      </div>`;
-  }).join('') : `
-    <div class="mob-empty-row" style="text-align:center;padding:10px 0">
-      No upcoming events listed yet.
-      <div style="margin-top:8px">
-        <button class="mob-btn mob-btn-primary" style="font-size:0.8rem;padding:8px 16px;min-height:38px;margin:0 auto;display:inline-flex" onclick="toggleSidebar()">Add event</button>
-      </div>
-    </div>`;
-
-  const eventsCard = `
-    <div class="mob-card">
-      <div class="mob-card-label" style="justify-content:space-between">
-        <span>Upcoming Events & Deadlines <span class="mob-card-count">${allEvents.length}</span></span>
-        <button onclick="toggleSidebar()" style="background:none;border:none;color:var(--accent);font-size:0.75rem;font-weight:600;cursor:pointer">+ Add</button>
-      </div>
-      ${eventRowsHtml}
-      <div style="font-size:0.62rem;color:var(--muted);text-align:center;margin-top:8px">Tap to complete, hold to edit or delete</div>
-    </div>`;
-
-  el.innerHTML = progressCard + sessionCard + targetsCard + eventsCard;
 }
 
 // ── RENDER ALL ────────────────────────────────────────────────
@@ -5086,8 +5033,8 @@ function renderNavSubjects(){
   const tod=today();
 
   function buildItem(s){
-    const todayTargets=(d.targets[s.id]||[]).filter(t=>t.date<=tod&&!t.done);
-    const fts=d.fixedTargets[s.id]||[];
+    const todayTargets=(d.tasks[s.id]||[]).filter(t=>t.date<=tod&&!t.done);
+    const fts=d.fixedTasks[s.id]||[];
     const ftDone=fts.filter(ft=>isFTDone(s.id,ft.id)).length;
     const pendingCount=todayTargets.length+(fts.length-ftDone);
     return `<div class="nav-subject-item" onclick="openSubjectTargetsPopup('${s.id}')" style="cursor:pointer;justify-content:space-between">
@@ -5120,8 +5067,8 @@ window.openSubjectTargetsPopup = function(subjId){
   const s=d.subjects.find(x=>x.id===subjId);
   if(!s)return;
   const tod=today();
-  const todayTargets=(d.targets[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:1);
-  const fts=d.fixedTargets[s.id]||[];
+  const todayTargets=(d.tasks[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:1);
+  const fts=d.fixedTasks[s.id]||[];
   const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
   const [y,m,day]=tod.split('-');
   const label=MONTHS[+m-1]+' '+day+', '+y;
@@ -5135,12 +5082,12 @@ window.openSubjectTargetsPopup = function(subjId){
 
   if(todayTargets.length){
     const doneCount=todayTargets.filter(t=>t.done).length;
-    body+=`<div class="cdm-section-label" style="color:var(--orange);margin-top:8px">◆ Targets (${doneCount}/${todayTargets.length} done)</div>`;
+    body+=`<div class="cdm-section-label" style="color:var(--orange);margin-top:8px">Tasks (${doneCount}/${todayTargets.length} done)</div>`;
     body+=todayTargets.map(t=>`<div class="cdm-row"><span class="cdm-cb ${t.done?'done':''}">${t.done?'✓':'○'}</span><span class="cdm-text ${t.done?'done':''}">${esc(t.text)}${t.date<tod?` <span class="cdm-badge carried">carried</span>`:''}</span></div>`).join('');
   }
 
   if(!fts.length&&!todayTargets.length){
-    body+=`<div style="color:var(--muted);font-size:0.8rem;padding:0.5rem 0;text-align:center">No targets for today.</div>`;
+    body+=`<div style="color:var(--muted);font-size:0.8rem;padding:0.5rem 0;text-align:center">No tasks for today.</div>`;
   }
 
   document.getElementById('cdm-title').textContent=label;
@@ -5166,9 +5113,7 @@ function init(){
   if(tdMin) tdMin.min=dateStr(now);
   renderSwatches();
 
-  document.getElementById('subj-name')?.addEventListener('keydown',e=>{if(e.key==='Enter')addSubject();});
-  document.getElementById('subj-ftarget')?.addEventListener('keydown',e=>{if(e.key==='Enter')addSubject();});
-  document.getElementById('task-text')?.addEventListener('keydown',e=>{if(e.key==='Enter')addEntry();});
+  // Goal, task, and event inputs are bound inline per subject card and modal.
   document.getElementById('login-email')?.addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('login-pass')?.focus();});
   document.getElementById('login-pass')?.addEventListener('keydown',e=>{if(e.key==='Enter')doLogin();});
   document.getElementById('signup-pass2')?.addEventListener('keydown',e=>{if(e.key==='Enter')doSignup();});
@@ -5205,7 +5150,7 @@ if(document.readyState==='loading'){
       <div class="hl-stage" id="auth-hairline-stage" role="img" aria-label="Interactive isometric stack of study sheets responding to pointer movement"></div>
       <div class="auth-visual-copy">
         <div class="auth-visual-title">A quiet desk for deep study</div>
-        <div class="auth-visual-sub">Daily targets, timed focus sessions, semester milestones, and calendar records in one quiet workspace.</div>
+        <div class="auth-visual-sub">Goals, daily tasks, timed focus sessions, and calendar records in one quiet workspace.</div>
       </div>
       <div class="hl-note">
         <span>Synced via account</span>
@@ -5215,7 +5160,7 @@ if(document.readyState==='loading'){
 
     <div class="auth-box">
       <div class="auth-logo">Sign in to Study Diary</div>
-      <div class="auth-subtitle">Your targets and sessions stay synced across phone and desktop.</div>
+      <div class="auth-subtitle">Your goals, tasks, and sessions stay synced across phone and desktop.</div>
 
       <div class="auth-tabs" role="tablist">
         <button type="button" class="auth-tab active" data-tab="login" onclick="switchAuthTab('login')">Sign in</button>
@@ -5321,7 +5266,7 @@ if(document.readyState==='loading'){
 
 <div id="app-screen">
 
-<div id="sidebar-backdrop" class="sidebar-backdrop" onclick="toggleSidebar()"></div>
+
 
 <!-- DESKTOP LEFT NAV -->
 <nav class="desktop-nav" id="desktop-nav" aria-label="Primary navigation">
@@ -5353,9 +5298,7 @@ if(document.readyState==='loading'){
       <button type="button" class="topnav-pill-btn" id="btn-subjects-pop" onclick="toggleTopPopover('subjects')" aria-expanded="false">
         <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Subjects</span>
       </button>
-      <button type="button" class="header-add-btn" onclick="closeTopPopovers();toggleSidebar()" title="Add subject, task, or event">
-        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Add</span>
-      </button>
+
       <button type="button" class="topnav-avatar-btn" id="btn-account-pop" onclick="toggleTopPopover('account')" aria-label="Account menu" aria-expanded="false">
         <span id="nav-avatar">U</span>
       </button>
@@ -5388,69 +5331,6 @@ if(document.readyState==='loading'){
   </div>
 </nav>
 
-<div id="sidebar" class="sidebar" role="dialog" aria-modal="true" aria-label="Add to Study Diary">
-  <div class="sheet-grabber" aria-hidden="true"></div>
-  <div class="sidebar-head sidebar-head-minimal">
-    <button type="button" class="btn btn-ghost btn-sm" onclick="toggleSidebar()" aria-label="Close panel"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-  </div>
-
-  <div class="add-mode-tabs" role="tablist">
-    <button type="button" class="add-mode-tab active" id="add-tab-entry" onclick="switchAddDrawerTab('entry')" role="tab" aria-selected="true">Task or event</button>
-    <button type="button" class="add-mode-tab" id="add-tab-subject" onclick="switchAddDrawerTab('subject')" role="tab" aria-selected="false">Subject or skill</button>
-  </div>
-
-  <!-- Tab 1 (default): Task / Event -->
-  <div class="add-pane active" id="add-pane-entry">
-    <div class="form-group">
-      <div class="type-toggle">
-        <button type="button" class="type-btn sel-task" id="type-task-btn" onclick="setEntryType('task')">Task</button>
-        <button type="button" class="type-btn" id="type-event-btn" onclick="setEntryType('event')">Event</button>
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label" for="task-subj">Subject</label>
-      <select id="task-subj"><option value="">Choose subject</option></select>
-    </div>
-    <div class="form-group">
-      <label class="form-label" id="entry-label" for="task-text">Title</label>
-      <input type="text" id="task-text" placeholder=""/>
-    </div>
-    <div class="form-group">
-      <label class="form-label" id="date-label" for="task-date">Date (optional)</label>
-      <input type="date" id="task-date"/>
-    </div>
-    <div id="urgent-wrap" class="add-urgent-row">
-      <button type="button" class="urgent-toggle-btn" id="urgent-btn" onclick="toggleUrgent()">
-        <span class="dot"></span><span id="urgent-label">Mark urgent</span>
-      </button>
-    </div>
-    <button type="button" class="btn btn-primary btn-full add-submit-btn" id="add-entry-btn" onclick="addEntry()">Add to diary</button>
-  </div>
-
-  <!-- Tab 2: Subject / Skill -->
-  <div class="add-pane" id="add-pane-subject">
-    <div class="form-group">
-      <div class="type-toggle">
-        <button type="button" class="type-btn sel-type" id="subj-type-academic" onclick="setSbjType('academic')">Academic</button>
-        <button type="button" class="type-btn" id="subj-type-skill" onclick="setSbjType('skill')">Skill</button>
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label" id="subj-name-label" for="subj-name">Subject name</label>
-      <input type="text" id="subj-name" placeholder=""/>
-    </div>
-    <div class="form-group">
-      <label class="form-label" for="subj-ftarget">Daily target (optional)</label>
-      <input type="text" id="subj-ftarget" placeholder=""/>
-    </div>
-    <div class="form-group">
-      <label class="form-label">Accent color</label>
-      <div class="swatches" id="swatch-container"></div>
-    </div>
-    <button type="button" class="btn btn-primary btn-full add-submit-btn" onclick="addSubject()" id="add-subj-btn">Add subject</button>
-  </div>
-</div>
-
 <div id="main-content" class="main-content">
 
   <!-- Global inactivity strip: only shows when alert/critical -->
@@ -5472,7 +5352,7 @@ if(document.readyState==='loading'){
         <span id="user-email-header"></span>
       </div>
       <span class="topbar-sync-label" title="Cloud sync active"><span class="sync-dot"></span>Synced</span>
-      <button type="button" class="header-add-btn" onclick="toggleSidebar()" title="Add subject, task, or event"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Add</span></button>
+      
     </div>
   </header>
 
@@ -5493,49 +5373,55 @@ if(document.readyState==='loading'){
 <div class="page-wrap">
 
   <div id="panel-diary" class="panel active">
-    <!-- Mobile-only dashboard: dedicated, minimal view (not a shrunk desktop copy).
-         Hidden on desktop; shown instead of .diary-main under 768px. -->
-    <div id="mobile-dashboard" class="mobile-only"></div>
-
     <div class="diary-main">
-      <!-- Dashboard hero: KPIs + semester status -->
       <div id="dashboard-hero"></div>
+      <div id="mobile-dashboard" class="mobile-only"></div>
 
-      <div id="urgent-banner" style="display:none"></div>
-
-      <!-- Personal Growth section -->
-      <div class="section-container" id="personal-banner">
-        <div class="section-banner-inner">
-          <span class="banner-title">Personal Growth</span>
-          <span class="banner-right-meta" id="personal-sub">Skills you are building</span>
-        </div>
-        <div id="skills-area"></div>
+      <div class="ov-tabs" role="tablist" aria-label="Overview sections">
+        <button type="button" class="ov-tab-btn active" id="ov-tab-subjects" role="tab" aria-selected="true" onclick="switchOverviewTab('subjects')">
+          Subjects
+        </button>
+        <button type="button" class="ov-tab-btn" id="ov-tab-events" role="tab" aria-selected="false" onclick="switchOverviewTab('events')">
+          Events <span class="ov-tab-count" id="ov-events-count"></span>
+        </button>
       </div>
 
-      <!-- Academics section -->
-      <div class="section-container" id="academics-banner">
-        <div class="section-banner-inner">
-          <span class="banner-title">Academics</span>
-          <span class="banner-right-meta" id="academics-sub">Current semester</span>
+      <div class="ov-tab-pane active" id="ov-pane-subjects" role="tabpanel">
+        <div id="urgent-banner" style="display:none"></div>
+
+        <!-- Academics section -->
+        <div class="section-container" id="academics-banner">
+          <div class="section-banner-inner">
+            <span class="banner-title">Academics</span>
+            <span class="banner-right-meta" id="academics-sub">Subjects</span>
+          </div>
+          <div id="subjects-area"></div>
         </div>
-        <div id="subjects-area"></div>
+
+        <!-- Personal Growth section -->
+        <div class="section-container" id="personal-banner">
+          <div class="section-banner-inner">
+            <span class="banner-title">Personal Growth</span>
+            <span class="banner-right-meta" id="personal-sub">Skills you are building</span>
+          </div>
+          <div id="skills-area"></div>
+        </div>
+      </div>
+
+      <div class="ov-tab-pane" id="ov-pane-events" role="tabpanel">
+        <div class="ov-events-wrap">
+          <div class="ov-events-head">
+            <span class="ov-events-title">Upcoming Events</span>
+            <span class="ov-events-hint">Add events from each subject’s menu (⋯)</span>
+          </div>
+          <div id="events-list"></div>
+        </div>
       </div>
     </div>
 
-    <aside class="diary-side">
-      <!-- Semester status card -->
+    <aside class="diary-side" aria-hidden="true" style="display:none">
       <div id="semester-side-card"></div>
-
-      <!-- Today's progress -->
       <div id="today-progress-card"></div>
-
-      <!-- Upcoming events -->
-      <div class="events-panel">
-        <div class="events-panel-title">
-          <span>Upcoming Events</span>
-        </div>
-        <div id="events-list"></div>
-      </div>
     </aside>
   </div>
 
@@ -5608,7 +5494,7 @@ if(document.readyState==='loading'){
           <select id="hm-type-select" class="hm-filter-select" onchange="onHmTypeChange()">
             <option value="all">All Activity</option>
             <option value="sessions">Sessions Only</option>
-            <option value="targets">Targets Only</option>
+            <option value="targets">Tasks Only</option>
             <option value="fixed">Fixed Habits Only</option>
           </select>
         </div>
@@ -5797,8 +5683,7 @@ if(document.readyState==='loading'){
   <div id="panel-events" class="panel"></div>
 
 
-<!-- Floating Quick Add Button -->
-<button id="quick-add-fab" onclick="toggleSidebar()" aria-label="Add subject, task, or event"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+
 
 <!-- Mobile bottom navigation — Clean app navigation for mobile -->
 <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
@@ -5820,6 +5705,32 @@ if(document.readyState==='loading'){
 </nav>
 
 </div></div></div>
+
+<!-- ── SUBJECT EVENT MODAL ── -->
+<div id="subj-event-modal" style="position:fixed;inset:0;background:var(--scrim-modal);z-index:500;display:none;align-items:center;justify-content:center;pointer-events:all;" onclick="if(event.target===this)closeSubjEventModal()">
+  <div class="modal-box" style="max-width:420px;width:92%">
+    <div class="modal-header">
+      <h3 class="modal-title">Add event</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeSubjEventModal()" aria-label="Close">×</button>
+    </div>
+    <input type="hidden" id="subj-event-sid" value=""/>
+    <div style="display:flex;flex-direction:column;gap:var(--s3)">
+      <div style="font-size:0.84rem;color:var(--text-soft)" id="subj-event-subj-label"></div>
+      <div class="form-group" style="margin:0">
+        <label class="form-label" for="subj-event-text">Event name</label>
+        <input type="text" id="subj-event-text" placeholder="" onkeydown="if(event.key==='Enter')submitSubjEvent()"/>
+      </div>
+      <div class="form-group" style="margin:0">
+        <label class="form-label" for="subj-event-date">Date (optional)</label>
+        <input type="date" id="subj-event-date" style="width:100%;box-sizing:border-box"/>
+      </div>
+      <div style="display:flex;gap:var(--s2);margin-top:var(--s2)">
+        <button type="button" class="btn btn-ghost" onclick="closeSubjEventModal()" style="flex:1">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="submitSubjEvent()" style="flex:1">Add event</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- ── SEMESTER START MODAL ── -->
 <div id="sem-start-modal" style="position:fixed;inset:0;background:var(--scrim-modal);z-index:500;display:none;align-items:center;justify-content:center;pointer-events:all;" onclick="if(event.target===this)closeSemStartModal()">
