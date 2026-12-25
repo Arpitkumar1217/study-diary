@@ -5,7 +5,7 @@
  *   - Vercel serverless endpoints (api/*.js)
  */
 
-const ALL_SEM_NUMS = [2, 3, 4, 5, 6, 7, 8];
+const ALL_SEM_NUMS = [1, 2, 3, 4, 5, 6, 7, 8];
 const SESSION_MIN_SECS = 1800;
 
 export function todayISO(now = new Date()) {
