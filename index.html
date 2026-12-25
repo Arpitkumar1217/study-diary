@@ -16,53 +16,32 @@
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
 
 <script type="module">
-// ── PASTE YOUR FIREBASE CONFIG HERE ──────────────────────────
-// For Firebase JS SDK v7.20.0 and later, measurementId is optional
-const firebaseConfig = {
-  apiKey: "AIzaSyBEPPCZuqXZljIn95_e03hl04URZoWiglA",
-  authDomain: "study-tracker-77be0.firebaseapp.com",
-  projectId: "study-tracker-77be0",
-  storageBucket: "study-tracker-77be0.firebasestorage.app",
-  messagingSenderId: "461306071178",
-  appId: "1:461306071178:web:33e174a2b85b464ae24573",
-  measurementId: "G-N0GMMXNQDL"
-};
-// ── PASTE YOUR WEB PUSH VAPID KEY HERE (from Firebase Console → Project Settings → Cloud Messaging) ──
-const VAPID_KEY = "BDov2IJM9K2dpXWkcyzXerC5G1CwweKQG1wb5-74R_mq2gWjWm3RrEwxLhzjzlwbt-194GsQ4a_TDZVGHXkSJEM";
-// ─────────────────────────────────────────────────────────────
+// ── SUPABASE CONFIG (client-safe publishable key, protected by RLS) ──
+const SUPABASE_URL = 'https://eftucxsmbqwobctnhpod.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_VhtX494eaDtGTJtQhmK20Q_apJAIIYt';
 
-import { initializeApp }           from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged,
-         sendPasswordResetEmail, updatePassword }
-                                   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, serverTimestamp }
-                                   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { getMessaging, getToken, onMessage }
-                                   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging.js";
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 
-// ── INIT ──────────────────────────────────────────────────────
-const app       = initializeApp(firebaseConfig);
-const auth      = getAuth(app);
-const db        = getFirestore(app);
-let   messaging = null;
-try { messaging = getMessaging(app); } catch(e) { console.warn("FCM not available:", e); }
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+  },
+});
+
+window.StudyDiarySupabase = { client: supabase, url: SUPABASE_URL };
 
 // ── GLOBALS ────────────────────────────────────────────────────
 const COLORS = ['#4ecdc4','#52c98e','#74a9e8','#f07c88','#9e8be0','#e2b053','#5b9bd5','#d18cb8'];
 let urgentOn=false, selectedColor=COLORS[0], calYear, calMonth, entryType='task', hmYear, sidebarOpen=false;
 let currentUser = null;
-let unsubFirestore = null;
-let localData = null; // in-memory mirror of Firestore data
+let realtimeChannel = null;
+let localData = null; // in-memory mirror of Supabase Postgres row
+let _pendingSave = false;
 
 // ── HELPERS ───────────────────────────────────────────────────
 function genId(){ return Date.now().toString(36)+Math.random().toString(36).slice(2,6); }
-// SINGLE SOURCE OF TRUTH for Date → "YYYY-MM-DD" conversion.
-// Uses LOCAL calendar fields (getFullYear/getMonth/getDate), never
-// .toISOString() (which serializes in UTC and silently shifts the
-// date backward by one day for any timezone ahead of UTC — e.g.
-// midnight IST is still the previous day in UTC). Every date-key
-// generated anywhere in this app — today's date, calendar/heatmap
-// iteration, streaks, notifications — must go through this function.
 function dateStr(dt){
   const y = dt.getFullYear();
   const m = String(dt.getMonth()+1).padStart(2,'0');
@@ -83,9 +62,7 @@ function daysUntil(ds){
 function isOverdue(ds){ return ds&&ds<today(); }
 function esc(str){ return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
-// ── FIRESTORE SYNC ────────────────────────────────────────────
-function userDocRef(uid){ return doc(db,'users',uid,'diary','data'); }
-
+// ── SUPABASE POSTGRES SYNC ────────────────────────────────────
 function emptyData(){
   return {subjects:[],tasks:[],events:[],targets:{},fixedTargets:{},fixedTargetDone:{},lastCarryDate:null,completedSubjects:[],semesters:[],sessions:[],
     activeSession:null,
@@ -93,47 +70,88 @@ function emptyData(){
   };
 }
 
-async function saveToFirestore(data){
+let _saveQueue = null;
+async function saveToCloud(data){
   if(!currentUser) return;
+  _pendingSave = true;
   try {
-    await setDoc(userDocRef(currentUser.uid), { ...data, _updatedAt: serverTimestamp() });
-  } catch(e) { console.error("Save failed:", e); showToast("△ Save failed – check connection","error"); }
+    const { error } = await supabase.from('study_diary_state').upsert({
+      user_id: currentUser.id,
+      payload: data,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'user_id' });
+    if(error) throw error;
+  } catch(e) {
+    console.error("Supabase save failed:", e);
+    showToast("Save failed — check connection","error");
+  } finally {
+    setTimeout(()=>{ _pendingSave = false; }, 350);
+  }
 }
+const saveToSupabase = saveToCloud; // legacy alias
 
-function subscribeFirestore(uid){
-  if(unsubFirestore) unsubFirestore();
-  unsubFirestore = onSnapshot(userDocRef(uid), snap => {
-    // If this snapshot is triggered by our own local write (still pending server confirmation),
-    // skip updating localData — we already mutated it optimistically and rendered.
-    // Only update from snapshots that reflect confirmed server state.
-    if(snap.metadata.hasPendingWrites) return;
-    if(snap.exists()){
-      localData = snap.data();
-      delete localData._updatedAt;
+async function loadFromCloud(uid){
+  try {
+    const { data, error } = await supabase
+      .from('study_diary_state')
+      .select('payload')
+      .eq('user_id', uid)
+      .maybeSingle();
+    if(error) throw error;
+    if(data && data.payload && typeof data.payload === 'object'){
+      localData = { ...emptyData(), ...data.payload };
     } else {
       localData = emptyData();
-      saveToFirestore(localData);
+      await saveToCloud(localData);
     }
     runCarryForward();
     renderAll();
-  }, err => {
-    console.error("Firestore listen error:", err);
-    showToast("△ Sync error – retrying…","error");
-  });
+  } catch(e) {
+    console.error("Supabase load error:", e);
+    showToast("Sync error — retrying","error");
+    if(!localData) localData = emptyData();
+    renderAll();
+  }
 }
 
-// ── LOCAL DATA ACCESSORS (wrapping in-memory + Firestore) ─────
+function unsubscribeCloud(){
+  if(realtimeChannel){
+    supabase.removeChannel(realtimeChannel).catch(()=>{});
+    realtimeChannel = null;
+  }
+}
+
+async function subscribeCloud(uid){
+  unsubscribeCloud();
+  await loadFromCloud(uid);
+  try {
+    realtimeChannel = supabase
+      .channel('study-diary-' + uid)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'study_diary_state',
+        filter: 'user_id=eq.' + uid,
+      }, payload => {
+        if(_pendingSave) return;
+        const next = payload && payload.new && payload.new.payload;
+        if(next && typeof next === 'object'){
+          localData = { ...emptyData(), ...next };
+          runCarryForward();
+          renderAll();
+        }
+      })
+      .subscribe();
+  } catch(e) {
+    console.warn("Realtime subscription unavailable:", e);
+  }
+}
+
+// ── LOCAL DATA ACCESSORS (wrapping in-memory + Supabase) ──────
 function load(){ return localData || emptyData(); }
 function save(d){
   localData = d;
-  saveToFirestore(d);
-  // Centralized re-render: EVERY state mutation in this app flows through
-  // save(), so triggering the full render pipeline here — rather than
-  // requiring each of the ~30 mutator functions to remember to call
-  // renderAll() themselves — guarantees no user action can ever leave
-  // the UI stale. This is the single source of truth for "when do we
-  // repaint" and it can never silently drift out of sync with "when did
-  // the data change," because they are now the same event.
+  saveToCloud(d);
   if(typeof renderAll==='function') renderAll();
 }
 
@@ -156,7 +174,6 @@ window.switchAuthTab = function(tab){
   if(s) s.style.display = tab==='signup'?'block':'none';
   if(p) p.style.display = tab==='password'?'block':'none';
 
-  // Sync email between forms for convenience
   const loginEmail = document.getElementById('login-email')?.value.trim();
   const resetEmail = document.getElementById('reset-email');
   const changeEmail = document.getElementById('change-email');
@@ -177,19 +194,14 @@ window.switchPasswordMode = function(mode){
   const changeBtn = document.getElementById('pwd-mode-change-btn');
   const resetPanel = document.getElementById('pwd-panel-reset');
   const changePanel = document.getElementById('pwd-panel-change');
-
   if(resetBtn) resetBtn.classList.toggle('active', mode === 'reset');
   if(changeBtn) changeBtn.classList.toggle('active', mode === 'change');
   if(resetPanel) resetPanel.style.display = mode === 'reset' ? 'block' : 'none';
   if(changePanel) changePanel.style.display = mode === 'change' ? 'block' : 'none';
-
   const rEmail = document.getElementById('reset-email')?.value;
   const cEmail = document.getElementById('change-email')?.value;
-  if(mode === 'change' && rEmail && !cEmail) {
-    document.getElementById('change-email').value = rEmail;
-  } else if(mode === 'reset' && cEmail && !rEmail) {
-    document.getElementById('reset-email').value = cEmail;
-  }
+  if(mode === 'change' && rEmail && !cEmail) document.getElementById('change-email').value = rEmail;
+  else if(mode === 'reset' && cEmail && !rEmail) document.getElementById('reset-email').value = cEmail;
 };
 
 window.togglePasswordVisibility = function(inputId, btnEl){
@@ -203,15 +215,28 @@ window.togglePasswordVisibility = function(inputId, btnEl){
   }
 };
 
+function friendlyAuthError(err){
+  const msg = String((err && err.message) || err || '').toLowerCase();
+  if(msg.includes('invalid login credentials')) return 'Incorrect email or password.';
+  if(msg.includes('email not confirmed')) return 'Please confirm your email from your inbox before signing in.';
+  if(msg.includes('already registered') || msg.includes('already exists')) return 'This email is already registered.';
+  if(msg.includes('invalid email')) return 'Invalid email address.';
+  if(msg.includes('password should be at least') || msg.includes('weak')) return 'Password must be at least 6 characters.';
+  if(msg.includes('rate limit') || msg.includes('too many')) return 'Too many attempts. Try again later.';
+  if(msg.includes('network') || msg.includes('fetch')) return 'Network connection failed. Try again.';
+  return (err && err.message) ? err.message : 'Authentication error. Try again.';
+}
+
 window.doLogin = async function(){
   const email = document.getElementById('login-email').value.trim();
   const pass  = document.getElementById('login-pass').value;
-  if(!email||!pass){ showToast("Enter email & password","error"); return; }
+  if(!email||!pass){ showToast("Enter email and password","error"); return; }
   setAuthLoading(true,'login');
   try {
-    await signInWithEmailAndPassword(auth, email, pass);
+    const { error } = await supabase.auth.signInWithPassword({ email, password: pass });
+    if(error) throw error;
   } catch(e){
-    showToast(friendlyAuthError(e.code),"error");
+    showToast(friendlyAuthError(e),"error");
   }
   setAuthLoading(false,'login');
 };
@@ -225,9 +250,18 @@ window.doSignup = async function(){
   if(pass.length<6){ showToast("Password must be 6+ characters","error"); return; }
   setAuthLoading(true,'signup');
   try {
-    await createUserWithEmailAndPassword(auth, email, pass);
+    const { data, error } = await supabase.auth.signUp({ email, password: pass });
+    if(error) throw error;
+    if(data && data.user && !data.session){
+      showToast("Account created. Check your email to confirm before signing in.","success");
+      switchAuthTab('login');
+      const le = document.getElementById('login-email');
+      if(le) le.value = email;
+    } else {
+      showToast("Account created.","success");
+    }
   } catch(e){
-    showToast(friendlyAuthError(e.code),"error");
+    showToast(friendlyAuthError(e),"error");
   }
   setAuthLoading(false,'signup');
 };
@@ -236,19 +270,19 @@ window.doPasswordReset = async function(){
   const email = (document.getElementById('reset-email')?.value || document.getElementById('login-email')?.value || '').trim();
   const statusBox = document.getElementById('reset-status-box');
   if(statusBox){ statusBox.style.display='none'; statusBox.className='auth-status-box'; }
-
   if(!email){ showToast("Enter your email address","error"); return; }
   setAuthLoading(true,'reset');
   try {
-    await sendPasswordResetEmail(auth, email);
-    showToast("Password reset email sent! Check your inbox.","success");
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin });
+    if(error) throw error;
+    showToast("Password reset email sent. Check your inbox.","success");
     if(statusBox){
       statusBox.textContent = `Reset link sent to ${email}. Check your inbox (and spam folder) to set your new password.`;
       statusBox.className = "auth-status-box success";
       statusBox.style.display = "block";
     }
   } catch(e){
-    const msg = friendlyAuthError(e.code);
+    const msg = friendlyAuthError(e);
     showToast(msg,"error");
     if(statusBox){
       statusBox.textContent = msg;
@@ -265,9 +299,7 @@ window.doDirectPasswordChange = async function(){
   const newPass = document.getElementById('change-new-pass')?.value;
   const newPass2 = document.getElementById('change-new-pass2')?.value;
   const statusBox = document.getElementById('change-status-box');
-
   if(statusBox){ statusBox.style.display='none'; statusBox.className='auth-status-box'; }
-
   if(!email||!oldPass||!newPass||!newPass2){ showToast("Fill all fields","error"); return; }
   if(newPass.length<6){ showToast("New password must be 6+ characters","error"); return; }
   if(newPass!==newPass2){ showToast("New passwords do not match","error"); return; }
@@ -276,35 +308,31 @@ window.doDirectPasswordChange = async function(){
   setAuthLoading(true,'change');
   isDirectPasswordChangeInProgress = true;
   try {
-    const cred = await signInWithEmailAndPassword(auth, email, oldPass);
-    await updatePassword(cred.user, newPass);
-    await signOut(auth);
+    const { error: signInErr } = await supabase.auth.signInWithPassword({ email, password: oldPass });
+    if(signInErr) throw signInErr;
+    const { error: updErr } = await supabase.auth.updateUser({ password: newPass });
+    if(updErr) throw updErr;
+    await supabase.auth.signOut();
     isDirectPasswordChangeInProgress = false;
 
-    showToast("Password changed successfully! Please sign in.","success");
+    showToast("Password changed. Please sign in.","success");
     if(statusBox){
-      statusBox.textContent = "Password changed successfully! You can now sign in with your new password.";
+      statusBox.textContent = "Password changed. You can now sign in with your new password.";
       statusBox.className = "auth-status-box success";
       statusBox.style.display = "block";
     }
-
-    if(document.getElementById('change-old-pass')) document.getElementById('change-old-pass').value = '';
-    if(document.getElementById('change-new-pass')) document.getElementById('change-new-pass').value = '';
-    if(document.getElementById('change-new-pass2')) document.getElementById('change-new-pass2').value = '';
-
+    ['change-old-pass','change-new-pass','change-new-pass2'].forEach(id=>{
+      const el=document.getElementById(id); if(el) el.value='';
+    });
     const loginEmailInput = document.getElementById('login-email');
     const loginPassInput = document.getElementById('login-pass');
     if(loginEmailInput) loginEmailInput.value = email;
     if(loginPassInput) loginPassInput.value = '';
-
-    setTimeout(()=>{
-      switchAuthTab('login');
-      loginPassInput?.focus();
-    }, 1200);
+    setTimeout(()=>{ switchAuthTab('login'); loginPassInput?.focus(); }, 1000);
   } catch(e){
     isDirectPasswordChangeInProgress = false;
-    try { await signOut(auth); } catch(_){}
-    const msg = friendlyAuthError(e.code);
+    try { await supabase.auth.signOut(); } catch(_){}
+    const msg = friendlyAuthError(e);
     showToast(msg,"error");
     if(statusBox){
       statusBox.textContent = msg;
@@ -316,150 +344,100 @@ window.doDirectPasswordChange = async function(){
 };
 
 window.doLogout = async function(){
-  if(!confirm('Log out?')) return;
-  if(unsubFirestore){ unsubFirestore(); unsubFirestore=null; }
+  if(!confirm('Sign out?')) return;
+  unsubscribeCloud();
   localData = null;
   notifCheckedOnOpen = false;
-  await signOut(auth);
+  await supabase.auth.signOut();
 };
 
 function setAuthLoading(on, form){
   const btn = document.getElementById(form+'-btn');
-  if(btn) btn.disabled = on;
-  if(btn){
-    if(form==='login') btn.textContent = on ? 'Please wait…' : 'Sign In';
-    else if(form==='signup') btn.textContent = on ? 'Please wait…' : 'Create Account';
-    else if(form==='reset') btn.textContent = on ? 'Sending link…' : 'Send Reset Link';
-    else if(form==='change') btn.textContent = on ? 'Updating password…' : 'Update Password';
-    else btn.textContent = on ? 'Please wait…' : 'Submit';
-  }
+  if(!btn) return;
+  btn.disabled = on;
+  if(form==='login') btn.textContent = on ? 'Please wait…' : 'Sign in';
+  else if(form==='signup') btn.textContent = on ? 'Please wait…' : 'Create account';
+  else if(form==='reset') btn.textContent = on ? 'Sending link…' : 'Send reset link';
+  else if(form==='change') btn.textContent = on ? 'Updating password…' : 'Update password';
+  else btn.textContent = on ? 'Please wait…' : 'Submit';
 }
 
-function friendlyAuthError(code){
-  const map = {
-    'auth/user-not-found':'No account found with this email.',
-    'auth/wrong-password':'Incorrect password.',
-    'auth/email-already-in-use':'This email is already registered.',
-    'auth/invalid-email':'Invalid email address.',
-    'auth/weak-password':'Password must be at least 6 characters.',
-    'auth/too-many-requests':'Too many attempts. Try again later.',
-    'auth/invalid-credential':'Incorrect email or password.',
-    'auth/missing-email':'Please enter your email address.',
-    'auth/requires-recent-login':'Please sign in again before changing password.',
-    'auth/network-request-failed':'Network connection failed. Try again.',
-  };
-  return map[code] || 'Authentication error. Try again.';
-}
-
-// ── AUTH STATE LISTENER ───────────────────────────────────────
-onAuthStateChanged(auth, user => {
-  if(isDirectPasswordChangeInProgress) return;
+// ── AUTH STATE LISTENER (Supabase) ────────────────────────────
+function handleSignedInUser(user){
   currentUser = user;
+  const ue=document.getElementById('user-email'); if(ue) ue.textContent=user.email;
+  const ueh=document.getElementById('user-email-header'); if(ueh) ueh.textContent=user.email;
+  const na=document.getElementById('nav-avatar'); if(na) na.textContent=user.email[0].toUpperCase();
+  const se=document.getElementById('settings-email'); if(se) se.textContent=user.email;
+  const sa=document.getElementById('settings-avatar'); if(sa) sa.textContent=user.email[0].toUpperCase();
+  showAppScreen();
+  subscribeCloud(user.id);
+  initNotifications();
+}
+
+supabase.auth.onAuthStateChange((_event, session) => {
+  if(isDirectPasswordChangeInProgress) return;
+  const user = session && session.user ? session.user : null;
   if(user){
-    const ue=document.getElementById('user-email'); if(ue) ue.textContent=user.email;
-    const ueh=document.getElementById('user-email-header'); if(ueh) ueh.textContent=user.email;
-    const na=document.getElementById('nav-avatar'); if(na) na.textContent=user.email[0].toUpperCase();
-    const se=document.getElementById('settings-email'); if(se) se.textContent=user.email;
-    const sa=document.getElementById('settings-avatar'); if(sa) sa.textContent=user.email[0].toUpperCase();
-    showAppScreen();
-    subscribeFirestore(user.uid);
-    initNotifications();
+    if(!currentUser || currentUser.id !== user.id){
+      handleSignedInUser(user);
+    }
   } else {
+    unsubscribeCloud();
+    currentUser = null;
+    localData = null;
     showAuthScreen();
   }
 });
 
-// ── NOTIFICATIONS ─────────────────────────────────────────────
+// Initial session check on load
+supabase.auth.getSession().then(({ data }) => {
+  if(data && data.session && data.session.user){
+    if(!currentUser) handleSignedInUser(data.session.user);
+  } else {
+    showAuthScreen();
+  }
+}).catch(()=>showAuthScreen());
+
+// ── NOTIFICATIONS (Browser Notifications API — no Firebase needed) ──
 let notifPermission = 'default';
-let notifCheckedOnOpen = false; // resets each login session
+let notifCheckedOnOpen = false;
 
-// Per-user, per-day dedup keys stored in localStorage
-function notifKey(type){ return `sd_notif_${type}_${currentUser?.uid||'anon'}`; }
-function notifShownToday(type){ return localStorage.getItem(notifKey(type)) === today(); }
-function markNotifShown(type){ localStorage.setItem(notifKey(type), today()); }
-
-// Waits for the service worker to become ready, but never hangs forever:
-// resolves with the registration if it's ready within timeoutMs, or null
-// otherwise. Needed because this Service Worker is registered from a
-// blob: URL (there's no separate hosted .js file to register normally in
-// a single-file app) — browsers reject that kind of registration, so
-// navigator.serviceWorker.ready can permanently never resolve. Anything
-// that needs SW readiness must go through this instead of awaiting that
-// promise directly, or it risks hanging indefinitely.
-function waitForSW(timeoutMs){
-  return new Promise(res=>{
-    if(!('serviceWorker' in navigator)){ res(null); return; }
-    const t = setTimeout(()=>res(null), timeoutMs);
-    navigator.serviceWorker.ready
-      .then(r=>{ clearTimeout(t); res(r); })
-      .catch(()=>{ clearTimeout(t); res(null); });
-  });
-}
-
-async function initNotifications(){
+function initNotifications(){
   if(!('Notification' in window)){
     document.querySelectorAll('.notif-toggle-btn').forEach(btn=>{
-      btn.textContent='○ Notifs Unavailable'; btn.classList.add('unavailable');
+      btn.textContent='Notifications unavailable';
+      btn.disabled=true;
+      btn.classList.add('unavailable');
     });
     return;
   }
   notifPermission = Notification.permission;
   updateNotifBtn();
-  if(notifPermission === 'granted'){
-    await waitForSW(1500); // bounded — never blocks FCM setup indefinitely
-    await registerFCM();
-  }
 }
 
 window.requestNotifPermission = async function(){
-  if(!('Notification' in window)){
-    showToast("Notifications not supported in this browser","error"); return;
-  }
-  // Give the service worker a brief chance to be ready (helps some mobile
-  // browsers), but never block the actual permission prompt on it — SW
-  // readiness isn't required for Notification.requestPermission() itself.
-  await waitForSW(1500);
-  notifPermission = await Notification.requestPermission();
+  if(!('Notification' in window)){ showToast('Browser does not support notifications','error'); return; }
+  if(Notification.permission==='denied'){ showToast('Notifications blocked in browser settings','error'); return; }
+  const perm = await Notification.requestPermission();
+  notifPermission = perm;
   updateNotifBtn();
-  if(notifPermission==='granted'){
-    showToast("◐ Notifications enabled!","success");
-    await registerFCM();
-    notifCheckedOnOpen = false;
-    checkOnOpenNotifications();
-  } else if(notifPermission==='denied'){
-    showToast("Notifications blocked — enable in browser settings","error");
-  } else {
-    showToast("Notifications were not enabled","error");
-  }
+  if(perm==='granted') showToast('Notifications enabled','success');
 };
 
 function updateNotifBtn(){
   document.querySelectorAll('.notif-toggle-btn').forEach(btn=>{
     if(notifPermission==='granted'){
-      btn.textContent='◐ Notifications On';
+      btn.textContent='Notifications on';
       btn.classList.add('on');
+    } else if(notifPermission==='denied'){
+      btn.textContent='Notifications blocked';
+      btn.classList.remove('on');
     } else {
       btn.textContent='Enable notifications';
       btn.classList.remove('on');
     }
   });
-}
-
-async function registerFCM(){
-  if(!messaging || !VAPID_KEY || VAPID_KEY==='YOUR_VAPID_KEY') return;
-  try {
-    const token = await getToken(messaging, { vapidKey: VAPID_KEY });
-    if(token && currentUser){
-      await setDoc(doc(db,'users',currentUser.uid,'fcmTokens',token.slice(-20)),
-        { token, device: navigator.userAgent.slice(0,80), updatedAt: serverTimestamp() },
-        { merge: true });
-    }
-  } catch(e){ console.warn("FCM token error:", e); }
-  if(messaging){
-    onMessage(messaging, payload => {
-      showToast(`◐ ${payload.notification?.title || 'Study Reminder'}`, 'info');
-    });
-  }
 }
 
 // ── SW NOTIFICATION HELPER ───────────────────────────────────
@@ -489,7 +467,7 @@ async function swNotify(title, options){
 }
 
 // ── ON-OPEN NOTIFICATION ENGINE ────────────────────────────────
-// Called once per session (from renderAll after Firestore is ready).
+// Called once per session (from renderAll after Supabase is ready).
 //
 // TODAY'S LOGIC:
 //   hour >= 2   → "2am block": non-fixed target progress/warnings
@@ -773,14 +751,14 @@ async function firePastEventsNotif(ds){
 // NO copying. Undone past-date targets show in today's view via
 // display filter (t.date <= tod && !t.done). They appear with a
 // "carried" label based on date alone — no duplicate entries.
-// This function only cleans up legacy carried copies from Firestore.
+// This function only cleans up legacy carried copies from Supabase.
 function runCarryForward(){
   const d = load();
   const tod = today();
 
   // Always clean up ANY copied targets (carried:true).
   // These were created by old code — remove them every run
-  // so stale copies from Firestore disappear immediately.
+  // so stale copies from Supabase disappear immediately.
   let cleaned = false;
   d.subjects.forEach(s=>{
     const before = (d.targets[s.id]||[]).length;
@@ -1731,7 +1709,7 @@ function updateSessionHintUI(elapsed){
 }
 
 // ── ACTIVE SESSION (single source of truth: d.activeSession, synced via
-// Firestore) ─────────────────────────────────────────────────────
+// Supabase) ─────────────────────────────────────────────────────
 // Elapsed time is ALWAYS derived from timestamps — startedAt, the running
 // total of paused time, and (if currently paused) when the pause began —
 // never from a local counter. This means the timer is correct immediately
@@ -1903,7 +1881,7 @@ window.resumeSession = function(){
   save(d);
 };
 
-// Notes are saved to Firestore on a short debounce (not on every keystroke)
+// Notes are saved to Supabase on a short debounce (not on every keystroke)
 // to avoid hammering writes while typing, and deliberately bypass the
 // auto-rendering save() wrapper so the textarea the user is actively
 // typing into is never overwritten mid-edit.
@@ -1914,7 +1892,7 @@ window.updateSessionNotes = function(val){
   d.activeSession.notes = val;
   localData = d;
   clearTimeout(_notesSaveTimer);
-  _notesSaveTimer = setTimeout(()=>{ saveToFirestore(load()); }, 800);
+  _notesSaveTimer = setTimeout(()=>{ saveToSupabase(load()); }, 800);
 };
 
 function buildFocusDisplay(targets){
@@ -4945,7 +4923,7 @@ function renderAll(){
     if(t) openFocusOverlay(t);
   }
 
-  // Fire on-open notifications once per session (after Firestore data is ready)
+  // Fire on-open notifications once per session (after Supabase data is ready)
   if(!notifCheckedOnOpen){
     notifCheckedOnOpen = true;
     checkOnOpenNotifications();
@@ -5062,7 +5040,7 @@ function init(){
   document.getElementById('change-new-pass2')?.addEventListener('keydown',e=>{if(e.key==='Enter')doDirectPasswordChange();});
 
   // The active session (if any) lives in d.activeSession, synced via
-  // Firestore — renderSessionPanel() (called as part of the normal render
+  // Supabase — renderSessionPanel() (called as part of the normal render
   // pipeline once data loads) reads it and shows the correct state on any
   // device, with elapsed time always computed fresh from timestamps. All
   // this needs is a ticking display refresh.
@@ -5078,7 +5056,6 @@ if(document.readyState==='loading'){
 
 <link rel="stylesheet" href="./styles.css"/>
 <script src="./js/api-client.js" defer></script>
-<script type="module" src="./js/supabase-client.js"></script>
 </head>
 <body>
 
@@ -5797,7 +5774,7 @@ if(document.readyState==='loading'){
 <!-- ── INLINE SERVICE WORKER ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v10';importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js');importScripts('https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js');self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'data:image/png;base64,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'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
+  const swCode = `const CACHE='study-diary-v10';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'data:image/png;base64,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'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
   const blob = new Blob([swCode], {type:'application/javascript'});
   const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){
