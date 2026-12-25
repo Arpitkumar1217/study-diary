@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#182028"/>
+      <stop offset="100%" stop-color="#0b0e11"/>
+    </linearGradient>
+    <mask id="cut">
+      <rect width="100" height="100" fill="#fff"/>
+      <line x1="25" y1="41.2" x2="41.2" y2="43.0" stroke="#000" stroke-width="2.9" stroke-linecap="round"/>
+      <line x1="25" y1="50.0" x2="41.2" y2="51.8" stroke="#000" stroke-width="2.9" stroke-linecap="round"/>
+      <line x1="25" y1="58.8" x2="35.8" y2="60.0" stroke="#000" stroke-width="2.9" stroke-linecap="round"/>
+      <polygon points="59.0,24.5 73.8,24.5 73.8,58.4 66.4,53.2 59.0,58.4" fill="#000"/>
+    </mask>
+  </defs>
+  <rect width="100" height="100" rx="22.5" fill="url(#bg)"/>
+  <rect x="0.8" y="0.8" width="98.4" height="98.4" rx="21.7" fill="none" stroke="#e9eff5" stroke-opacity="0.12" stroke-width="1"/>
+  <g mask="url(#cut)">
+    <polygon points="18.5,29 33,26.5 47.2,31.8 47.2,73.2 33,68 18.5,70.5" fill="#f1f5f9"/>
+    <polygon points="81.5,29 67,26.5 52.8,31.8 52.8,73.2 67,68 81.5,70.5" fill="#e0e8f0"/>
+  </g>
+  <polygon points="61.0,26.8 71.8,27.6 71.8,55.6 66.4,49.8 61.0,55.6" fill="#4ecdc4"/>
+</svg>

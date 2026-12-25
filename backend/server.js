@@ -40,11 +40,18 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
 const ALLOWED_STATIC_FILES = new Set([
   '/index.html',
   '/styles.css',
+  '/manifest.webmanifest',
+  '/icons/favicon.svg',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-maskable-512.png',
+  '/icons/apple-touch-icon.png',
   '/js/api-client.js',
   '/js/ui-shell.js',
   '/js/supabase-client.js',
