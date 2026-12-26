@@ -98,15 +98,15 @@ function migratePayloadToV2(raw){
         ...emptyData(),
         ...raw,
         schemaVersion: 2,
-        subjects: Array.isArray(raw.subjects) ? raw.subjects : [],
-        goals: Array.isArray(raw.goals) ? raw.goals : [],
-        events: Array.isArray(raw.events) ? raw.events : [],
-        tasks: (raw.tasks && typeof raw.tasks === 'object' && !Array.isArray(raw.tasks)) ? raw.tasks : {},
-        fixedTasks: (raw.fixedTasks && typeof raw.fixedTasks === 'object' && !Array.isArray(raw.fixedTasks)) ? raw.fixedTasks : {},
+        subjects: _cleanArr(raw.subjects),
+        goals: _cleanArr(raw.goals),
+        events: _cleanArr(raw.events),
+        tasks: _cleanMapArr(raw.tasks),
+        fixedTasks: _cleanMapArr(raw.fixedTasks),
         fixedTaskDone: (raw.fixedTaskDone && typeof raw.fixedTaskDone === 'object' && !Array.isArray(raw.fixedTaskDone)) ? raw.fixedTaskDone : {},
-        completedSubjects: Array.isArray(raw.completedSubjects) ? raw.completedSubjects : [],
-        semesters: Array.isArray(raw.semesters) ? raw.semesters : [],
-        sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+        completedSubjects: _cleanArr(raw.completedSubjects),
+        semesters: _cleanArr(raw.semesters),
+        sessions: _cleanArr(raw.sessions),
       },
       migrated: false
     };
@@ -178,29 +178,66 @@ async function saveToCloud(data){
 }
 const saveToSupabase = saveToCloud; // legacy alias
 
+let _inFlightLoad = null;
+function _cleanArr(a){ return Array.isArray(a) ? a.filter(x => x !== null && x !== undefined) : []; }
+function _cleanMapArr(obj){
+  const out = {};
+  if(!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for(const [k,v] of Object.entries(obj)) out[k] = _cleanArr(v);
+  return out;
+}
+function _sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
 async function loadFromCloud(uid){
-  try {
-    const { data, error } = await supabase
-      .from('study_diary_state')
-      .select('payload')
-      .eq('user_id', uid)
-      .maybeSingle();
-    if(error) throw error;
-    if(data && data.payload && typeof data.payload === 'object'){
-      const _res = migratePayloadToV2(data.payload);
+  if(_inFlightLoad) return _inFlightLoad;
+  _inFlightLoad = (async () => {
+    let fetched = null;
+    let fetchErr = null;
+    const maxAttempts = 3;
+    for(let attempt = 1; attempt <= maxAttempts; attempt++){
+      try {
+        const { data, error } = await supabase
+          .from('study_diary_state')
+          .select('payload')
+          .eq('user_id', uid)
+          .maybeSingle();
+        if(error) throw error;
+        fetched = data;
+        fetchErr = null;
+        break;
+      } catch(e) {
+        fetchErr = e;
+        if(e && e.name === 'AbortError') break;
+        if(typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        if(attempt < maxAttempts) await _sleep(attempt === 1 ? 800 : 1800);
+      }
+    }
+
+    if(fetchErr){
+      console.error("Supabase load error:", fetchErr);
+      if(typeof navigator !== 'undefined' && navigator.onLine === false){
+        if(!localData) localData = emptyData();
+        showToast("Offline — showing local view","info");
+      } else if(!localData){
+        localData = emptyData();
+        showToast("Couldn't reach server — pull to refresh","error");
+      }
+    } else if(fetched && fetched.payload && typeof fetched.payload === 'object'){
+      const _res = migratePayloadToV2(fetched.payload);
       localData = _res.data;
-      if(_res.migrated) await saveToCloud(localData);
+      if(_res.migrated) saveToCloud(localData);
     } else {
       localData = emptyData();
-      await saveToCloud(localData);
+      saveToCloud(localData);
     }
-    runCarryForward();
-    renderAll();
-  } catch(e) {
-    console.error("Supabase load error:", e);
-    showToast("Sync error — retrying","error");
-    if(!localData) localData = emptyData();
-    renderAll();
+
+    try { runCarryForward(); } catch(e) { console.error("runCarryForward error:", e); }
+    try { renderAll(); } catch(e) { console.error("renderAll error:", e); }
+  })();
+  try {
+    await _inFlightLoad;
+  } finally {
+    _inFlightLoad = null;
   }
 }
 
@@ -960,19 +997,6 @@ function migrateToSemesters(){
   const d = load();
   // Phase 1: create semesters array from nothing
   if(!d.semesters || !d.semesters.length){
-    if(!d.subjects || !d.subjects.length) return;
-    const sem2 = {
-      id:genId(), number:2, label:'Semester 2',
-      status:'active',
-      actualStartDate: today(),
-      plannedEndDate: null,
-      actualCompletionDate: null,
-      completionType: null
-    };
-    d.semesters = [sem2];
-    d.subjects = d.subjects.map(s=>({...s, type:'academic', semesterId:sem2.id}));
-    save(d);
-    console.log('Migrated subjects to Semester 2');
     return;
   }
   // Phase 2: upgrade old schema (status:'ended' → 'completed', add new fields)
@@ -2849,10 +2873,10 @@ function computeTodayTargetStats(){
 function renderStats(){
   const d=load(); const tod=today();
   const { pendingTargets, doneToday, totalTargetsToday } = computeTodayTargetStats();
-  document.getElementById('stat-total').textContent=pendingTargets;
-  document.getElementById('stat-events').textContent=(d.events||[]).filter(e=>!e.done&&(!e.date||e.date>=tod)).length;
-  document.getElementById('stat-done').textContent=doneToday;
-  document.getElementById('stat-carried').textContent=totalTargetsToday;
+  const s1=document.getElementById('stat-total'); if(s1) s1.textContent=pendingTargets;
+  const s2=document.getElementById('stat-events'); if(s2) s2.textContent=(d.events||[]).filter(e=>e&&!e.done&&(!e.date||e.date>=tod)).length;
+  const s3=document.getElementById('stat-done'); if(s3) s3.textContent=doneToday;
+  const s4=document.getElementById('stat-carried'); if(s4) s4.textContent=totalTargetsToday;
 }
 
 // ── EVENTS PANEL ──────────────────────────────────────────────
@@ -4320,8 +4344,8 @@ function renderYearHeatmap(year){
     return;
   }
 
-  // ── SEMESTER / YEAR ZOOM: GitHub-style week columns over the range ──
-  const startDow = rangeStart.getDay();
+  // ── SEMESTER / YEAR ZOOM: single CSS Grid so month & day labels NEVER drift ──
+  const startDow = rangeStart.getDay(); // 0=Sun .. 6=Sat
   const totalDays = [];
   for(let i = 0; i < startDow; i++) totalDays.push(null);
   let cur = new Date(rangeStart);
@@ -4330,52 +4354,69 @@ function renderYearHeatmap(year){
 
   const numWeeks = totalDays.length / 7;
   const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-
-  // Month label positions (week index of 1st of each month within range)
-  const monthLabels = [];
-  const startMonthIdx = rangeStart.getMonth();
-  const monthCount = hmZoom==='semester' ? 6 : 12;
-  for(let m = 0; m < monthCount; m++){
-    const mIdx = (startMonthIdx + m) % 12;
-    const mYear = rangeStart.getFullYear() + Math.floor((startMonthIdx+m)/12);
-    const firstOfMonth = new Date(mYear, mIdx, 1);
-    if(firstOfMonth < rangeStart || firstOfMonth > rangeEnd) continue;
-    const dayOffset = Math.round((firstOfMonth - rangeStart) / 86400000);
-    const weekIdx = Math.floor((dayOffset + startDow) / 7);
-    monthLabels.push({ month: MONTHS[mIdx], week: weekIdx });
-  }
-
-  const CW = 15, CH = 13, GAP = 3;
-  const WEEK_STEP = CW + GAP;
-
-  let monthLabelsHtml = '';
-  monthLabels.forEach(ml => {
-    monthLabelsHtml += `<span class="hm-month-lbl" style="left:${ml.week * WEEK_STEP}px">${ml.month}</span>`;
-  });
-
   const DAY_LABELS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const dayLabelsHtml = DAY_LABELS.map((l,i) => `<div class="hm-day-label">${i%2===0?l:''}</div>`).join('');
 
   const weeks = [];
   for(let w = 0; w < numWeeks; w++) weeks.push(totalDays.slice(w*7, w*7+7));
-  const weeksHtml = weeks.map(week => {
-    const cells = week.map(ds => {
-      const lvl = cellLevel(ds);
-      const tip = cellTooltip(ds);
-      const isToday = ds === todayStr;
-      return `<div class="hm-cell hm-${lvl}${isToday?' hm-today':''}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds||''}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" ${ds?`onclick="openCalDay('${ds}')"`:''}></div>`;
-    }).join('');
-    return `<div class="hm-week-col">${cells}</div>`;
-  }).join('');
 
-  document.getElementById('year-heatmap-grid').innerHTML = `
-    <div class="hm-outer">
-      <div class="hm-day-labels">${dayLabelsHtml}</div>
-      <div class="hm-right">
-        <div class="hm-month-row" style="min-width:${numWeeks * WEEK_STEP}px">${monthLabelsHtml}</div>
-        <div class="hm-cells-row">${weeksHtml}</div>
-      </div>
-    </div>`;
+  // Derive each month's exact start column directly from the actual dates in each week.
+  // Placing labels in CSS grid-column tracks guarantees pixel-perfect alignment on
+  // desktop, tablet, and mobile regardless of cell size.
+  const monthSpans = [];
+  weeks.forEach((week, wIdx) => {
+    const firstOfMonth = week.find(ds => ds && ds.endsWith('-01'));
+    if(firstOfMonth){
+      const label = MONTHS[+firstOfMonth.split('-')[1] - 1];
+      monthSpans.push({ label, startCol: wIdx + 2 }); // col 1 = sticky day labels
+    } else if(wIdx === 0){
+      const firstReal = week.find(Boolean);
+      if(firstReal){
+        monthSpans.push({ label: MONTHS[+firstReal.split('-')[1] - 1], startCol: 2 });
+      }
+    }
+  });
+
+  // Row 1: sticky empty corner + month headers spanning their exact week columns
+  let gridHtml = `<div class="hm-grid-corner"></div>`;
+  monthSpans.forEach((ms, i) => {
+    const endCol = (i + 1 < monthSpans.length) ? monthSpans[i + 1].startCol : numWeeks + 2;
+    if(endCol - ms.startCol >= 1){
+      gridHtml += `<div class="hm-grid-month" style="grid-column:${ms.startCol} / ${endCol};grid-row:1">${ms.label}</div>`;
+    }
+  });
+
+  // Rows 2..8: Sun (row 2) through Sat (row 8)
+  for(let row = 0; row < 7; row++){
+    const gridRow = row + 2;
+    const lbl = (row % 2 === 0) ? DAY_LABELS[row] : '';
+    gridHtml += `<div class="hm-grid-day" style="grid-column:1;grid-row:${gridRow}">${lbl}</div>`;
+    for(let w = 0; w < numWeeks; w++){
+      const ds = weeks[w][row];
+      if(!ds){
+        gridHtml += `<div class="hm-cell hm-pad" style="grid-column:${w + 2};grid-row:${gridRow}" aria-hidden="true"></div>`;
+      } else {
+        const lvl = cellLevel(ds);
+        const tip = cellTooltip(ds);
+        const isToday = ds === todayStr;
+        gridHtml += `<div class="hm-cell hm-${lvl}${isToday?' hm-today':''}" style="grid-column:${w + 2};grid-row:${gridRow}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" onclick="openCalDay('${ds}')"></div>`;
+      }
+    }
+  }
+
+  const gridWrap = document.getElementById('year-heatmap-grid');
+  gridWrap.innerHTML = `<div class="hm-grid" style="--hm-weeks:${numWeeks}" role="grid" aria-label="Activity heatmap ${zoomLabel}">${gridHtml}</div>`;
+
+  // On narrow/mobile viewports, scroll horizontally so today's week is visible immediately.
+  if(window.innerWidth <= 768){
+    const scroller = gridWrap.closest('.hm-wrap');
+    const todayCell = gridWrap.querySelector('.hm-today');
+    if(scroller && todayCell){
+      requestAnimationFrame(() => {
+        const targetLeft = Math.max(0, todayCell.offsetLeft - scroller.clientWidth + 64);
+        scroller.scrollLeft = targetLeft;
+      });
+    }
+  }
 }
 
 window.changeHmYear = function(dir){
@@ -4976,45 +5017,54 @@ function renderMobileDashboard(){
 }
 
 // ── RENDER ALL ────────────────────────────────────────────────
+function _safeRender(label, fn){
+  try { fn(); } catch(e) { console.error('[renderAll] ' + label + ' failed:', e); }
+}
+
 function renderAll(){
   // Always preserve which subject cards are open before re-rendering
   const openIds=new Set([...document.querySelectorAll('.subj-card.open')].map(el=>el.id.replace('sc-','')));
-  renderStats(); renderSelect(); renderEventsPanel(); renderDiary(); renderNavSubjects();
-  renderDashboardHero(); renderSemesterSideCard(); renderTodayProgressCard(); renderMobileDashboard(); renderMobileTargetsPage(); renderMobileEventsPage();
-  renderGlobalInactivityStrip(); // system-wide inactivity awareness
-  if(typeof renderSessionPanel==="function") renderSessionPanel();
+  _safeRender('renderStats', renderStats);
+  _safeRender('renderSelect', renderSelect);
+  _safeRender('renderEventsPanel', renderEventsPanel);
+  _safeRender('renderDiary', renderDiary);
+  _safeRender('renderNavSubjects', renderNavSubjects);
+  _safeRender('renderDashboardHero', renderDashboardHero);
+  _safeRender('renderSemesterSideCard', renderSemesterSideCard);
+  _safeRender('renderTodayProgressCard', renderTodayProgressCard);
+  _safeRender('renderMobileDashboard', renderMobileDashboard);
+  _safeRender('renderMobileTargetsPage', renderMobileTargetsPage);
+  _safeRender('renderMobileEventsPage', renderMobileEventsPage);
+  _safeRender('renderGlobalInactivityStrip', renderGlobalInactivityStrip);
+  if(typeof renderSessionPanel==="function") _safeRender('renderSessionPanel', renderSessionPanel);
   openIds.forEach(id=>{document.getElementById('sc-'+id)?.classList.add('open');});
   const activeEl = document.querySelector('.panel.active');
   const activePanel = activeEl ? activeEl.id.replace('panel-','') : null;
-  if(activePanel==='calendar'){ renderRecordsPage(); restoreRecordsSectionPrefs(); }
+  if(activePanel==='calendar'){ _safeRender('renderRecordsPage', ()=>{ renderRecordsPage(); restoreRecordsSectionPrefs(); }); }
 
   if(document.getElementById('completed-modal')?.style.display === 'flex') {
-    renderCompleted();
+    _safeRender('renderCompleted', renderCompleted);
   }
 
-  // Run migration once if needed
-  migrateToSemesters();
-  // Check auto-completion of semesters with past planned end dates
-  checkAutoCompletion();
-  updateBanners();
+  _safeRender('migrateToSemesters', migrateToSemesters);
+  _safeRender('checkAutoCompletion', checkAutoCompletion);
+  _safeRender('updateBanners', updateBanners);
 
   // Restore focus overlay if was in focus mode
   const d=load();
   const settings=d.execSettings||{};
   if(settings.focusMode&&settings.activeTaskId&&!_focusTimerInterval){
-    const t=(d.execTasks||[]).find(x=>x.id===settings.activeTaskId);
-    if(t) openFocusOverlay(t);
+    const t=(d.execTasks||[]).find(x=>x&&x.id===settings.activeTaskId);
+    if(t) _safeRender('openFocusOverlay', ()=>openFocusOverlay(t));
   }
 
   // Fire on-open notifications once per session (after Supabase data is ready)
   if(!notifCheckedOnOpen){
     notifCheckedOnOpen = true;
-    checkOnOpenNotifications();
+    _safeRender('checkOnOpenNotifications', checkOnOpenNotifications);
   }
 
-  // Refresh logbook if open (calendar already covered by renderRecordsPage above;
-  // session panel already covered by the unconditional renderSessionPanel() call above)
-  if(activePanel==='logbook') renderLogbook();
+  if(activePanel==='logbook') _safeRender('renderLogbook', renderLogbook);
 }
 window.renderAll = renderAll;
 
@@ -5825,7 +5875,7 @@ if(document.readyState==='loading'){
 <!-- ── INLINE SERVICE WORKER ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v11';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
+  const swCode = `const CACHE='study-diary-v12';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
   const blob = new Blob([swCode], {type:'application/javascript'});
   const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){
