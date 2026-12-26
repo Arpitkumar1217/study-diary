@@ -35,7 +35,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
 window.StudyDiarySupabase = { client: supabase, url: SUPABASE_URL };
 
 // ── GLOBALS ────────────────────────────────────────────────────
-const COLORS = ['#4ecdc4','#52c98e','#74a9e8','#f07c88','#9e8be0','#e2b053','#5b9bd5','#d18cb8'];
+const COLORS = ['#7ab3ad','#78b393','#8aa7c9','#d9848d','#a395cc','#d4af6a','#7b9eb8','#c490ad'];
 let urgentOn=false, selectedColor=COLORS[0], calYear, calMonth, entryType='goal', hmYear, sidebarOpen=false;
 let overviewTab='subjects', goalUrgentMap={}, shownFixedSubjs=new Set(), lbAcadColor=COLORS[0], lbSkillColor=COLORS[0];
 let subjSelectMode=new Set(), subjSelectedItems={}, weekReportOffset=0, sessionPickerOpen=false;
@@ -2461,7 +2461,7 @@ window.quickStartSession = function(subjId, items, ev){
   d.activeSession = {
     subjectId: subjId,
     subjectName: s.name || '',
-    subjectColor: s.color || '#4ecdc4',
+    subjectColor: s.color || '#7ab3ad',
     startedAt: Date.now(),
     pausedAt: null,
     totalPausedMs: 0,
@@ -3387,8 +3387,8 @@ function renderSubjCard(s, d, tod){
   const hasPickable = (openTasks + openGoals) > 0;
 
   const metaParts = [];
-  if(openGoals > 0) metaParts.push(openGoals + 'g');
-  if(openTasks > 0) metaParts.push(openTasks + 't');
+  if(openGoals > 0) metaParts.push(openGoals + 'G');
+  if(openTasks > 0) metaParts.push(openTasks + 'T');
   const metaTxt = metaParts.join(' · ');
 
   const goalsHtml = buildGoalsSection(s, goals);
@@ -4354,6 +4354,7 @@ window.openCalDay = function(ds){
 };
 window.closeCalDay = function(){
   document.getElementById('cal-day-modal').style.display='none';
+  document.querySelectorAll('.hm-cell.is-selected,.hm-m-cell.is-selected').forEach(el=>el.classList.remove('is-selected'));
 };
 
 
@@ -4635,7 +4636,7 @@ function renderYearHeatmap(year){
       const lvl = cellLevel(ds);
       const tip = cellTooltip(ds);
       const isToday = ds === todayStr;
-      cellsHtml += `<div class="hm-m-cell hm-${lvl}${isToday?' hm-today':''}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" onclick="openCalDay('${ds}')"><span class="hm-m-daynum">${day}</span></div>`;
+      cellsHtml += `<div class="hm-m-cell hm-${lvl}${isToday?' hm-today':''}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds}" data-lvl="${lvl}" role="button" tabindex="0" aria-label="${ds}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" onclick="hmTapCell('${ds}',this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();hmTapCell('${ds}',this);}"><span class="hm-m-daynum">${day}</span></div>`;
     }
     document.getElementById('year-heatmap-grid').innerHTML = `<div class="hm-month-grid">${cellsHtml}</div>`;
     return;
@@ -4695,7 +4696,7 @@ function renderYearHeatmap(year){
         const lvl = cellLevel(ds);
         const tip = cellTooltip(ds);
         const isToday = ds === todayStr;
-        gridHtml += `<div class="hm-cell hm-${lvl}${isToday?' hm-today':''}" style="grid-column:${w + 2};grid-row:${gridRow}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" onclick="openCalDay('${ds}')"></div>`;
+        gridHtml += `<div class="hm-cell hm-${lvl}${isToday?' hm-today':''}" style="grid-column:${w + 2};grid-row:${gridRow}" data-tip="${tip.replace(/"/g,'&quot;')}" data-date="${ds}" data-lvl="${lvl}" role="button" tabindex="0" aria-label="${ds}" onmouseenter="hmTip(event,this)" onmouseleave="hmHide()" onclick="hmTapCell('${ds}',this)" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();hmTapCell('${ds}',this);}"></div>`;
       }
     }
   }
@@ -4733,8 +4734,47 @@ window.changeHmYear = function(dir){
   renderYearHeatmap(hmYear);
 };
 
-// ── HEATMAP TOOLTIP ───────────────────────────────────────────
+// ── HEATMAP TOOLTIP & TACTILE TAP HANDLER ─────────────────────
+let _hmTapTimer = null;
+function updateHmPreview(el){
+  const pv = document.getElementById('hm-tap-preview');
+  const txtEl = document.getElementById('hm-tap-preview-text');
+  const dotEl = document.getElementById('hm-tap-preview-dot');
+  if(!pv || !txtEl || !dotEl) return;
+  if(!el){
+    pv.classList.remove('has-data');
+    txtEl.textContent = 'Tap any day to inspect activity';
+    dotEl.style.background = 'var(--hm-empty-border)';
+    return;
+  }
+  const tip = el.getAttribute('data-tip') || '';
+  const lvl = el.getAttribute('data-lvl') || 'empty';
+  const summary = tip.split('\n').slice(0, 3).join(' · ').replace(' — ', ' · ');
+  txtEl.textContent = summary || el.getAttribute('data-date') || '';
+  pv.classList.toggle('has-data', lvl !== 'empty' && lvl !== 'future');
+  const dotMap = {
+    l1:'var(--hm-1)', l2:'var(--hm-2)', l3:'var(--hm-3)', l4:'var(--hm-4)', l5:'var(--hm-5)',
+    empty:'var(--hm-empty-border)', future:'var(--hm-future-border)'
+  };
+  dotEl.style.background = dotMap[lvl] || 'var(--hm-empty-border)';
+}
+window.hmTapCell = function(ds, el){
+  if(!ds || !el) return;
+  hmHide();
+  updateHmPreview(el);
+  document.querySelectorAll('.hm-cell.is-selected,.hm-m-cell.is-selected').forEach(c=>c.classList.remove('is-selected'));
+  el.classList.remove('is-tapped');
+  void el.offsetWidth; // restart spring + ripple animation cleanly on repeated taps
+  el.classList.add('is-tapped', 'is-selected');
+  clearTimeout(_hmTapTimer);
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  _hmTapTimer = setTimeout(()=>{
+    el.classList.remove('is-tapped');
+    openCalDay(ds);
+  }, reduced ? 0 : 120);
+};
 window.hmTip = function(e, el){
+  updateHmPreview(el);
   const tip = document.getElementById('hm-tooltip');
   const txt = el.getAttribute('data-tip');
   if(!tip || !txt) return;
@@ -6052,7 +6092,25 @@ if(document.readyState==='loading'){
         <div id="year-heatmap-grid"></div>
       </div>
 
-      <!-- Filters, stats row, legend: collapsed by default -->
+      <!-- Compact interactive day preview + always-visible progression scale -->
+      <div class="hm-footer-bar">
+        <div class="hm-tap-preview" id="hm-tap-preview" aria-live="polite">
+          <span class="hm-tap-preview-dot" id="hm-tap-preview-dot" aria-hidden="true"></span>
+          <span id="hm-tap-preview-text">Tap any day to inspect activity</span>
+        </div>
+        <div class="hm-legend-inline" aria-label="Activity intensity scale">
+          <span class="hm-legend-label">Less</span>
+          <div class="hm-leg-cell hm-empty"></div>
+          <div class="hm-leg-cell hm-l1"></div>
+          <div class="hm-leg-cell hm-l2"></div>
+          <div class="hm-leg-cell hm-l3"></div>
+          <div class="hm-leg-cell hm-l4"></div>
+          <div class="hm-leg-cell hm-l5"></div>
+          <span class="hm-legend-label">More</span>
+        </div>
+      </div>
+
+      <!-- Filters & stats row: collapsed by default -->
       <div class="rec-section-body rec-body-hidden" id="hmfilters-body">
         <div class="hm-filter-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:var(--s3)">
           <select id="hm-filter-select" class="hm-filter-select" onchange="onHmFilterChange()">
@@ -6065,17 +6123,7 @@ if(document.readyState==='loading'){
           </select>
         </div>
         <div class="hm-stats-row" id="hm-stats-row" style="margin-top:var(--s3)"></div>
-        <div class="hm-legend-row">
-          <span class="hm-legend-label">Less</span>
-          <div class="hm-leg-cell hm-empty"></div>
-          <div class="hm-leg-cell hm-l1"></div>
-          <div class="hm-leg-cell hm-l2"></div>
-          <div class="hm-leg-cell hm-l3"></div>
-          <div class="hm-leg-cell hm-l4"></div>
-          <div class="hm-leg-cell hm-l5"></div>
-          <span class="hm-legend-label">More</span>
-          <span class="hm-legend-note">Intensity = study time + completions</span>
-        </div>
+        <div class="hm-legend-note" style="margin-left:0;margin-top:6px;">Intensity reflects study time and completions per day.</div>
       </div>
     </div>
 
@@ -6425,7 +6473,7 @@ if(document.readyState==='loading'){
 <!-- ── INLINE SERVICE WORKER ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v14';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
+  const swCode = `const CACHE='study-diary-v15';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
   const blob = new Blob([swCode], {type:'application/javascript'});
   const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){
