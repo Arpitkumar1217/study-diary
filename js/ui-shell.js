@@ -193,6 +193,8 @@
       document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
       const evModal = document.getElementById('subj-event-modal');
       if (evModal && evModal.style.display === 'flex') evModal.style.display = 'none';
+      const itemModal = document.getElementById('subj-item-modal');
+      if (itemModal && itemModal.style.display === 'flex') itemModal.style.display = 'none';
     }
   });
 })();

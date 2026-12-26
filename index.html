@@ -38,6 +38,7 @@ window.StudyDiarySupabase = { client: supabase, url: SUPABASE_URL };
 const COLORS = ['#4ecdc4','#52c98e','#74a9e8','#f07c88','#9e8be0','#e2b053','#5b9bd5','#d18cb8'];
 let urgentOn=false, selectedColor=COLORS[0], calYear, calMonth, entryType='goal', hmYear, sidebarOpen=false;
 let overviewTab='subjects', goalUrgentMap={}, shownFixedSubjs=new Set(), lbAcadColor=COLORS[0], lbSkillColor=COLORS[0];
+let subjSelectMode=new Set(), subjSelectedItems={}, weekReportOffset=0, sessionPickerOpen=false;
 let currentUser = null;
 let realtimeChannel = null;
 let localData = null; // in-memory mirror of Supabase Postgres row
@@ -232,6 +233,7 @@ async function loadFromCloud(uid){
     }
 
     try { runCarryForward(); } catch(e) { console.error("runCarryForward error:", e); }
+    try { enforceActiveSessionCap(); } catch(e) { console.error("enforceActiveSessionCap error:", e); }
     try { renderAll(); } catch(e) { console.error("renderAll error:", e); }
   })();
   try {
@@ -265,6 +267,7 @@ async function subscribeCloud(uid){
         if(next && typeof next === 'object'){
           localData = migratePayloadToV2(next).data;
           runCarryForward();
+          enforceActiveSessionCap();
           renderAll();
         }
       })
@@ -494,9 +497,8 @@ function handleSignedInUser(user){
   currentUser = user;
   const ue=document.getElementById('user-email'); if(ue) ue.textContent=user.email;
   const ueh=document.getElementById('user-email-header'); if(ueh) ueh.textContent=user.email;
-  const na=document.getElementById('nav-avatar'); if(na) na.textContent=user.email[0].toUpperCase();
+  // Minimal custom SVG user avatar kept intact (no initial letter).
   const se=document.getElementById('settings-email'); if(se) se.textContent=user.email;
-  const sa=document.getElementById('settings-avatar'); if(sa) sa.textContent=user.email[0].toUpperCase();
   showAppScreen();
   subscribeCloud(user.id);
   initNotifications();
@@ -1468,6 +1470,71 @@ window.deleteEvent = function(id){
   const d=load(); d.events=(d.events||[]).filter(e=>e.id!==id); save(d);
 };
 
+// Subject-centered modal for adding Goal, Task, or Fixed daily item (ONE place to add)
+window.openSubjItemModal = function(subjId, kind){
+  const d = load();
+  const s = d.subjects.find(x=>x.id===subjId);
+  if(!s) return;
+  const modal = document.getElementById('subj-item-modal');
+  if(!modal) return;
+  const titles = { goal: 'Add goal', task: 'Add task', fixed: 'Add fixed daily task' };
+  const labels = { goal: 'Goal title', task: 'Task title', fixed: 'Recurring daily task' };
+  document.getElementById('subj-item-sid').value = subjId;
+  document.getElementById('subj-item-kind').value = kind;
+  document.getElementById('subj-item-modal-title').textContent = titles[kind] || 'Add item';
+  document.getElementById('subj-item-input-label').textContent = labels[kind] || 'Title';
+  document.getElementById('subj-item-subj-label').innerHTML = `<span class="subj-dot" style="display:inline-block;vertical-align:middle;margin-right:6px;background:${s.color}"></span>${esc(s.name)}`;
+  document.getElementById('subj-item-text').value = '';
+  document.getElementById('subj-item-date').value = '';
+  document.getElementById('subj-item-goal-extras').style.display = kind === 'goal' ? 'flex' : 'none';
+  const uBtn = document.getElementById('subj-item-urgent');
+  if(uBtn){ uBtn.classList.remove('on'); uBtn.dataset.urgent = '0'; }
+  modal.style.display = 'flex';
+  setTimeout(()=>document.getElementById('subj-item-text')?.focus(), 40);
+};
+window.closeSubjItemModal = function(){
+  const modal = document.getElementById('subj-item-modal');
+  if(modal) modal.style.display = 'none';
+};
+window.toggleSubjItemUrgent = function(){
+  const uBtn = document.getElementById('subj-item-urgent');
+  if(!uBtn) return;
+  const next = uBtn.dataset.urgent !== '1';
+  uBtn.dataset.urgent = next ? '1' : '0';
+  uBtn.classList.toggle('on', next);
+};
+window.submitSubjItem = function(){
+  const subjId = document.getElementById('subj-item-sid')?.value || '';
+  const kind = document.getElementById('subj-item-kind')?.value || 'task';
+  const text = (document.getElementById('subj-item-text')?.value || '').trim();
+  if(!subjId || !text){ flash('subj-item-text'); return; }
+  const d = load();
+  if(kind === 'goal'){
+    const date = document.getElementById('subj-item-date')?.value || '';
+    const urgent = document.getElementById('subj-item-urgent')?.dataset.urgent === '1';
+    d.goals = d.goals || [];
+    d.goals.push({id:genId(),subjectId:subjId,text,date,urgent,done:false,doneDate:null,createdAt:Date.now()});
+    save(d);
+    closeSubjItemModal();
+    showToast('Goal added','success');
+  } else if(kind === 'fixed'){
+    d.fixedTasks[subjId] = d.fixedTasks[subjId] || [];
+    d.fixedTasks[subjId].push({id:genId(),text});
+    shownFixedSubjs.add(subjId);
+    save(d);
+    closeSubjItemModal();
+    showToast('Fixed daily task added','success');
+  } else {
+    d.tasks[subjId] = d.tasks[subjId] || [];
+    d.tasks[subjId].push({id:genId(),text,date:today(),done:false,carried:false});
+    save(d);
+    closeSubjItemModal();
+    showToast('Task added','success');
+  }
+  const card = document.getElementById('sc-'+subjId);
+  if(card) card.classList.add('open');
+};
+
 // Discreet corner menu on subject/skill cards
 window.toggleSubjCornerMenu = function(subjId, ev){
   if(ev) ev.stopPropagation();
@@ -1486,21 +1553,12 @@ window.subjMenuAction = function(subjId, action, ev){
   if(ev) ev.stopPropagation();
   document.querySelectorAll('.subj-corner-menu.open').forEach(m=>m.classList.remove('open'));
   document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b=>b.setAttribute('aria-expanded','false'));
-  const card = document.getElementById('sc-'+subjId);
-  if(action === 'goal'){
-    if(card) card.classList.add('open');
-    setTimeout(()=>document.getElementById('new-goal-'+subjId)?.focus(), 30);
-  } else if(action === 'task'){
-    if(card) card.classList.add('open');
-    setTimeout(()=>document.getElementById('new-task-'+subjId)?.focus(), 30);
-  } else if(action === 'fixed'){
-    shownFixedSubjs.add(subjId);
-    renderDiary();
-    const c2 = document.getElementById('sc-'+subjId);
-    if(c2) c2.classList.add('open');
-    setTimeout(()=>document.getElementById('new-ft-'+subjId)?.focus(), 40);
+  if(action === 'goal' || action === 'task' || action === 'fixed'){
+    window.openSubjItemModal(subjId, action);
   } else if(action === 'event'){
     window.openSubjEventModal(subjId);
+  } else if(action === 'session'){
+    window.quickStartSession(subjId, []);
   } else if(action === 'complete'){
     window.completeSubject(subjId);
   } else if(action === 'delete'){
@@ -2101,6 +2159,9 @@ let _sessionTargets  = new Set(); // target IDs selected in the picker, before s
 // running session timer (the live interval, and the page-reload restore
 // path) so they can never disagree about when a session becomes saveable.
 const SESSION_MIN_SECS = 1800;
+const SESSION_MAX_SECS = 8 * 3600; // Hard 8-hour automatic cap
+window.SESSION_MAX_SECS = SESSION_MAX_SECS;
+
 function updateSessionHintUI(elapsed){
   const hint = document.getElementById('session-min-hint');
   const cb = document.getElementById('session-complete-btn');
@@ -2112,58 +2173,191 @@ function updateSessionHintUI(elapsed){
   if(cb) cb.classList.toggle('ready', ready);
 }
 
-// ── ACTIVE SESSION (single source of truth: d.activeSession, synced via
-// Supabase) ─────────────────────────────────────────────────────
-// Elapsed time is ALWAYS derived from timestamps — startedAt, the running
-// total of paused time, and (if currently paused) when the pause began —
-// never from a local counter. This means the timer is correct immediately
-// after a page reload, after closing and reopening the browser, or when
-// opened on a completely different device: whoever asks "how much time
-// has elapsed" gets the same answer because it's computed from the same
-// stored instants, not accumulated locally.
-function getActiveSessionElapsedSecs(sess){
+// Always derived from timestamps — runs reliably in the background across refreshes/closed app.
+// Strictly capped at SESSION_MAX_SECS (8 hours).
+function getActiveSessionRawElapsedSecs(sess){
   if(!sess) return 0;
   const now = sess.pausedAt || Date.now();
   return Math.max(0, Math.floor((now - sess.startedAt - (sess.totalPausedMs||0)) / 1000));
+}
+function getActiveSessionElapsedSecs(sess){
+  return Math.min(SESSION_MAX_SECS, getActiveSessionRawElapsedSecs(sess));
 }
 function isActiveSessionRunning(sess){
   return !!sess && !sess.pausedAt;
 }
 
-// One persistent ticker, started once, that keeps any visible timer
-// displays (desktop session panel, mobile dashboard card) fresh every
-// second. It never holds any authoritative state itself — each tick just
-// re-reads d.activeSession and recomputes elapsed time fresh, so it can
-// never drift out of sync with the real timestamps.
+// Normalize legacy {text, type} or v7 {id, kind, subjectId, text, completedInSession}
+function normalizeSessionItem(it, fallbackSubjId){
+  if(!it || typeof it !== 'object') return null;
+  const kind = it.kind || (it.type === 'target' ? 'task' : (it.type || 'task'));
+  return {
+    id: it.id || null,
+    kind,
+    type: kind,
+    subjectId: it.subjectId || fallbackSubjId || null,
+    text: String(it.text || ''),
+    completedInSession: !!it.completedInSession,
+  };
+}
+
+// Check if an active session item is currently completed in the underlying data store
+function isLinkedItemDone(item, d, tod){
+  if(!item || !item.id) return !!item.completedInSession;
+  const sid = item.subjectId;
+  if(item.kind === 'fixed'){
+    return !!((((d.fixedTaskDone||{})[tod]||{})[sid]||{})[item.id]);
+  }
+  if(item.kind === 'goal'){
+    const g = (d.goals||[]).find(x=>x.id===item.id);
+    return g ? !!g.done : !!item.completedInSession;
+  }
+  const t = ((d.tasks||{})[sid]||[]).find(x=>x.id===item.id);
+  return t ? !!t.done : !!item.completedInSession;
+}
+
+function finalizeSessionObject(sess, durationSecs, autoStoppedAtCap, markItemsComplete){
+  const safeDuration = Math.min(SESSION_MAX_SECS, Math.max(0, Math.round(durationSecs)));
+  const items = (sess.targets||[]).map(it => normalizeSessionItem(it, sess.subjectId)).filter(Boolean);
+  const d = load();
+  const tod = today();
+  // On manual session completion, automatically mark all preselected goals/tasks done!
+  const finalizedItems = items.map(it => {
+    let completed = it.completedInSession || (it.id ? isLinkedItemDone(it, d, tod) : false);
+    if(markItemsComplete && it.id){
+      const sid = it.subjectId || sess.subjectId;
+      if(it.kind === 'goal'){
+        const g = (d.goals||[]).find(x=>x.id===it.id);
+        if(g){ g.done = true; g.doneDate = tod; completed = true; }
+      } else if(it.kind === 'task'){
+        const t = ((d.tasks||{})[sid]||[]).find(x=>x.id===it.id);
+        if(t){ t.done = true; t.doneDate = tod; completed = true; }
+      }
+    }
+    return { ...it, completedInSession: completed };
+  });
+  const plannedCount = finalizedItems.length;
+  const completedCount = finalizedItems.filter(it => it.completedInSession).length;
+  const startDt = new Date(sess.startedAt || Date.now());
+  return {
+    id: genId(),
+    date: dateStr(startDt),
+    startTime: startDt.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),
+    subjectId: sess.subjectId,
+    subjectName: sess.subjectName,
+    subjectColor: sess.subjectColor,
+    durationSecs: safeDuration,
+    autoStoppedAtCap: !!autoStoppedAtCap,
+    plannedCount,
+    completedCount,
+    targets: finalizedItems,
+    notes: sess.notes || '',
+  };
+}
+
+// Auto-stop & save any session that reached or exceeded 8 hours (even while app was closed).
+let _capGuardRunning = false;
+function enforceActiveSessionCap(){
+  if(_capGuardRunning) return false;
+  const d = load();
+  const sess = d.activeSession;
+  if(!sess) return false;
+  const raw = getActiveSessionRawElapsedSecs(sess);
+  if(raw < SESSION_MAX_SECS) return false;
+  _capGuardRunning = true;
+  try {
+    d.sessions = d.sessions || [];
+    d.sessions.push(finalizeSessionObject(sess, SESSION_MAX_SECS, true, false));
+    d.activeSession = null;
+    sessionPickerOpen = false;
+    save(d);
+    showToast('Session saved.', 'info');
+    return true;
+  } finally {
+    _capGuardRunning = false;
+  }
+}
+window.enforceActiveSessionCap = enforceActiveSessionCap;
+
+function renderLiveSessionBar(){
+  const bar = document.getElementById('live-session-bar');
+  if(!bar) return;
+  const sess = load().activeSession;
+  const activePanel = document.querySelector('.panel.active')?.id?.replace('panel-','');
+  if(!sess || activePanel === 'session'){
+    bar.classList.remove('visible');
+    bar.innerHTML = '';
+    return;
+  }
+  const elapsed = getActiveSessionElapsedSecs(sess);
+  const running = isActiveSessionRunning(sess);
+  bar.classList.add('visible');
+  bar.innerHTML = `
+    <div class="live-sess-left" onclick="switchTab('session');setNavActive('session');setMobNavActive('session')">
+      <span class="live-sess-dot${running?' running':''}" style="background:${sess.subjectColor||'var(--accent)'}"></span>
+      <span class="live-sess-subj">${esc(sess.subjectName||'Session')}</span>
+      <span class="live-sess-timer" id="live-sess-bar-timer">${fmtDuration(elapsed)}</span>
+    </div>
+    <div class="live-sess-actions">
+      <button type="button" class="live-sess-btn" onclick="${running?'pauseSession':'resumeSession'}()">${running?'Pause':'Resume'}</button>
+      <button type="button" class="live-sess-btn is-open" onclick="switchTab('session');setNavActive('session');setMobNavActive('session')">Open</button>
+    </div>`;
+}
+
+// Persistent ticker: checks 8h cap and updates every visible timer every second
 let _tickInterval = null;
 function startGlobalTicker(){
   if(_tickInterval) return;
   _tickInterval = setInterval(()=>{
     const sess = load().activeSession;
     if(!sess) return;
+    if(enforceActiveSessionCap()) return;
     const elapsed = getActiveSessionElapsedSecs(sess);
     const disp = document.getElementById('session-display');
     if(disp) disp.textContent = fmtDuration(elapsed);
     updateSessionHintUI(elapsed);
     const mDisp = document.getElementById('mob-sess-timer');
     if(mDisp) mDisp.textContent = fmtDuration(elapsed);
+    const bDisp = document.getElementById('live-sess-bar-timer');
+    if(bDisp) bDisp.textContent = fmtDuration(elapsed);
   }, 1000);
 }
 
-// Populate subject dropdown
+// Flush notes & re-check 8h cap when returning/leaving background
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden){
+    if(_notesSaveTimer){
+      clearTimeout(_notesSaveTimer);
+      _notesSaveTimer = null;
+      if(load().activeSession) saveToSupabase(load());
+    }
+  } else {
+    enforceActiveSessionCap();
+    renderLiveSessionBar();
+  }
+});
+window.addEventListener('pagehide', () => {
+  if(_notesSaveTimer){
+    clearTimeout(_notesSaveTimer);
+    _notesSaveTimer = null;
+    if(load().activeSession) saveToSupabase(load());
+  }
+});
+
 function populateSessionSubjects(){
   const sel = document.getElementById('session-subj-select');
   if(!sel) return;
   const d = load();
+  const prev = sel.value || d.lastSessionSubjId || '';
   const skills = d.subjects.filter(s => s.type === 'skill');
   const acad   = d.subjects.filter(s => s.type !== 'skill');
   let opts = '<option value="">Choose subject</option>';
   if(skills.length) opts += '<optgroup label="Skills">'  + skills.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('') + '</optgroup>';
   if(acad.length)   opts += '<optgroup label="Academics">'+ acad.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join('')  + '</optgroup>';
   sel.innerHTML = opts;
+  if(prev && d.subjects.some(s=>s.id===prev)) sel.value = prev;
 }
 
-// Format seconds → MM:SS or HH:MM:SS
 function fmtDuration(secs){
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
@@ -2186,45 +2380,29 @@ function resetSessionUI(){
   const sel     = document.getElementById('session-subj-select');
   if(setup)   setup.style.display   = 'block';
   if(running) running.style.display = 'none';
-  if(iw)      iw.style.display      = 'none';
-  if(sel)     { sel.disabled = false; sel.value = ''; }
+  if(sel){
+    sel.disabled = false;
+    const lastId = load().lastSessionSubjId;
+    if(lastId && load().subjects.some(s=>s.id===lastId)){
+      sel.value = lastId;
+      onSessionSubjChange();
+    } else if(iw){
+      iw.style.display = 'none';
+    }
+  } else if(iw){
+    iw.style.display = 'none';
+  }
 }
 
 window.onSessionSubjChange = function(){
-  const sid  = document.getElementById('session-subj-select')?.value;
+  // Full goals/tasks list intentionally removed from Focus.
+  // Preselect tasks inside a subject on Overview (Select tasks -> Start session).
+  _sessionTargets = new Set();
   const wrap = document.getElementById('session-items-wrap');
-  const list = document.getElementById('session-items-list');
-  if(!wrap || !list) return;
-  _sessionTargets = new Set(); // reset selection
-
-  if(!sid){ wrap.style.display='none'; return; }
-  const d   = load();
-  const tod = today();
-  const items = [];
-  (d.fixedTasks[sid]||[]).forEach(ft=>{
-    if(!isFTDone(sid,ft.id)) items.push({id:'ft_'+ft.id,text:ft.text,type:'fixed'});
-  });
-  (d.tasks[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
-    items.push({id:'tg_'+t.id,text:t.text,type:'task'});
-  });
-  (d.goals||[]).filter(g=>g.subjectId===sid&&!g.done).forEach(g=>{
-    items.push({id:'gl_'+g.id,text:g.text,type:'goal'});
-  });
-
-  if(!items.length){
-    list.innerHTML='<div style="font-size:0.8rem;color:var(--muted);padding:8px;font-style:italic">All items done — nothing pending</div>';
-  } else {
-    list.innerHTML = items.map(it=>`
-      <div class="sess-item-row" id="ssi-${it.id}" onclick="toggleSessItem('${it.id}','${it.type.replace(/'/g,'')}','${it.text.replace(/'/g,'`')}')">
-        <div class="sess-item-cb" id="ssicb-${it.id}"></div>
-        <div class="sess-item-text">${esc(it.text)}</div>
-        <span class="sess-item-badge ${it.type}">${it.type}</span>
-      </div>`).join('');
-  }
-  wrap.style.display = 'block';
+  if(wrap) wrap.style.display = 'none';
 };
 
-window.toggleSessItem = function(itemId, type, text){
+window.toggleSessItem = function(itemId){
   const row = document.getElementById('ssi-'+itemId);
   const cb  = document.getElementById('ssicb-'+itemId);
   if(!row) return;
@@ -2239,38 +2417,187 @@ window.toggleSessItem = function(itemId, type, text){
   }
 };
 
+// One-tap start from any task/goal/fixed item OR multi-task selection OR subject menu
+window.quickStartSession = function(subjId, items, ev){
+  if(ev) ev.stopPropagation();
+  const d = load();
+  const s = d.subjects.find(x=>x.id===subjId);
+  if(!s) return;
+  const linked = (Array.isArray(items) ? items : []).map(it => normalizeSessionItem({
+    id: it.id || null,
+    kind: it.kind || 'task',
+    subjectId: subjId,
+    text: it.text || '',
+    completedInSession: false,
+  }, subjId)).filter(Boolean);
+
+  if(d.activeSession){
+    if(d.activeSession.subjectId === subjId && linked.length){
+      d.activeSession.targets = d.activeSession.targets || [];
+      let added = 0;
+      linked.forEach(ni => {
+        if(!d.activeSession.targets.some(ex => ex.id && ex.id === ni.id && ex.kind === ni.kind)){
+          d.activeSession.targets.push(ni);
+          added++;
+        }
+      });
+      subjSelectMode.delete(subjId);
+      subjSelectedItems[subjId] = new Set();
+      save(d);
+      switchTab('session');
+      if(added) showToast(`Added ${added} item${added===1?'':'s'} to active session`, 'info');
+      return;
+    }
+    if(d.activeSession.subjectId !== subjId){
+      showToast(`Finish or discard your ${d.activeSession.subjectName} session first`, 'info');
+      switchTab('session');
+      return;
+    }
+    switchTab('session');
+    return;
+  }
+
+  d.lastSessionSubjId = subjId;
+  d.activeSession = {
+    subjectId: subjId,
+    subjectName: s.name || '',
+    subjectColor: s.color || '#4ecdc4',
+    startedAt: Date.now(),
+    pausedAt: null,
+    totalPausedMs: 0,
+    targets: linked,
+    notes: '',
+  };
+  subjSelectMode.delete(subjId);
+  subjSelectedItems[subjId] = new Set();
+  sessionPickerOpen = false;
+  save(d);
+  startGlobalTicker();
+  switchTab('session');
+  showToast(`Session started · ${s.name}`, 'success');
+};
+
+// Multi-task select mode inside a subject card
+window.toggleSubjSelectMode = function(subjId, ev){
+  if(ev) ev.stopPropagation();
+  if(subjSelectMode.has(subjId)){
+    subjSelectMode.delete(subjId);
+    subjSelectedItems[subjId] = new Set();
+  } else {
+    subjSelectMode.add(subjId);
+    subjSelectedItems[subjId] = subjSelectedItems[subjId] || new Set();
+  }
+  const wasOpen = document.getElementById('sc-'+subjId)?.classList.contains('open');
+  renderDiary();
+  if(wasOpen) document.getElementById('sc-'+subjId)?.classList.add('open');
+};
+
+window.toggleSubjPickItem = function(subjId, key, ev){
+  if(ev) ev.stopPropagation();
+  const set = subjSelectedItems[subjId] || (subjSelectedItems[subjId] = new Set());
+  if(set.has(key)) set.delete(key); else set.add(key);
+  const wasOpen = document.getElementById('sc-'+subjId)?.classList.contains('open');
+  renderDiary();
+  if(wasOpen) document.getElementById('sc-'+subjId)?.classList.add('open');
+};
+
+window.startSessionFromSelected = function(subjId, ev){
+  if(ev) ev.stopPropagation();
+  const set = subjSelectedItems[subjId] || new Set();
+  const d = load();
+  const items = [];
+  set.forEach(key => {
+    const idx = key.indexOf(':');
+    const kind = key.slice(0, idx);
+    const id = key.slice(idx + 1);
+    if(kind === 'goal'){
+      const g = (d.goals||[]).find(x=>x.id===id);
+      if(g) items.push({ id: g.id, kind: 'goal', text: g.text });
+    } else if(kind === 'fixed'){
+      const ft = (d.fixedTasks[subjId]||[]).find(x=>x.id===id);
+      if(ft) items.push({ id: ft.id, kind: 'fixed', text: ft.text });
+    } else {
+      const t = (d.tasks[subjId]||[]).find(x=>x.id===id);
+      if(t) items.push({ id: t.id, kind: 'task', text: t.text });
+    }
+  });
+  window.quickStartSession(subjId, items);
+};
+
 window.startSession = function(){
   const sel = document.getElementById('session-subj-select');
   if(!sel?.value){ showToast('Choose a subject first','error'); return; }
-
   const d   = load();
   const sid = sel.value;
-  const s   = d.subjects.find(x=>x.id===sid);
   const tod = today();
-
   const allItems = [];
-  (d.fixedTasks[sid]||[]).forEach(ft=>{
-    if(!isFTDone(sid,ft.id)) allItems.push({id:'ft_'+ft.id,text:ft.text,type:'fixed'});
-  });
   (d.tasks[sid]||[]).filter(t=>t.date<=tod&&!t.done).forEach(t=>{
-    allItems.push({id:'tg_'+t.id,text:t.text,type:'task'});
+    allItems.push({key:'tg_'+t.id, id:t.id, text:t.text, kind:'task'});
   });
   (d.goals||[]).filter(g=>g.subjectId===sid&&!g.done).forEach(g=>{
-    allItems.push({id:'gl_'+g.id,text:g.text,type:'goal'});
+    allItems.push({key:'gl_'+g.id, id:g.id, text:g.text, kind:'goal'});
   });
-  const chosenTargets = [];
-  allItems.forEach(it=>{ if(_sessionTargets.has(it.id)) chosenTargets.push({text:it.text,type:it.type}); });
+  const chosen = allItems.filter(it=>_sessionTargets.has(it.key)).map(it=>({ id:it.id, kind:it.kind, text:it.text }));
+  window.quickStartSession(sid, chosen);
+};
 
-  d.activeSession = {
-    subjectId: sid, subjectName: s?.name||'', subjectColor: s?.color||'#888',
-    startedAt: Date.now(), pausedAt: null, totalPausedMs: 0,
-    targets: chosenTargets, notes: ''
-  };
+// Check off a linked item directly inside the running Focus session!
+window.toggleActiveSessionItem = function(idx){
+  const d = load();
+  const sess = d.activeSession;
+  if(!sess || !Array.isArray(sess.targets) || !sess.targets[idx]) return;
+  const it = normalizeSessionItem(sess.targets[idx], sess.subjectId);
+  const sid = it.subjectId || sess.subjectId;
+  const tod = today();
+  let nextDone = !it.completedInSession;
+
+  if(it.id){
+    if(it.kind === 'fixed'){
+      d.fixedTaskDone = d.fixedTaskDone || {};
+      d.fixedTaskDone[tod] = d.fixedTaskDone[tod] || {};
+      d.fixedTaskDone[tod][sid] = d.fixedTaskDone[tod][sid] || {};
+      nextDone = !d.fixedTaskDone[tod][sid][it.id];
+      d.fixedTaskDone[tod][sid][it.id] = nextDone;
+    } else if(it.kind === 'goal'){
+      const g = (d.goals||[]).find(x=>x.id===it.id);
+      if(g){ nextDone = !g.done; g.done = nextDone; g.doneDate = nextDone ? tod : null; }
+    } else {
+      const t = ((d.tasks||{})[sid]||[]).find(x=>x.id===it.id);
+      if(t){ nextDone = !t.done; t.done = nextDone; t.doneDate = nextDone ? tod : null; }
+    }
+  }
+  sess.targets[idx] = { ...it, completedInSession: nextDone };
   save(d);
-  startGlobalTicker();
+};
+
+window.toggleSessionMidPicker = function(){
+  sessionPickerOpen = !sessionPickerOpen;
+  renderSessionPanel();
+};
+
+window.addOpenItemToSession = function(kind, id){
+  const d = load();
+  const sess = d.activeSession;
+  if(!sess) return;
+  const sid = sess.subjectId;
+  let text = '';
+  if(kind === 'goal'){
+    const g = (d.goals||[]).find(x=>x.id===id); if(!g) return; text = g.text;
+  } else if(kind === 'fixed'){
+    const ft = (d.fixedTasks[sid]||[]).find(x=>x.id===id); if(!ft) return; text = ft.text;
+  } else {
+    const t = (d.tasks[sid]||[]).find(x=>x.id===id); if(!t) return; text = t.text;
+  }
+  sess.targets = sess.targets || [];
+  if(!sess.targets.some(ex => ex && ex.id === id && (ex.kind||ex.type) === kind)){
+    sess.targets.push({ id, kind, type: kind, subjectId: sid, text, completedInSession: false });
+  }
+  sessionPickerOpen = false;
+  save(d);
 };
 
 window.pauseSession = function(){
+  if(enforceActiveSessionCap()) return;
   const d = load();
   if(!d.activeSession || d.activeSession.pausedAt) return;
   d.activeSession.pausedAt = Date.now();
@@ -2278,6 +2605,7 @@ window.pauseSession = function(){
 };
 
 window.resumeSession = function(){
+  if(enforceActiveSessionCap()) return;
   const d = load();
   if(!d.activeSession || !d.activeSession.pausedAt) return;
   d.activeSession.totalPausedMs = (d.activeSession.totalPausedMs||0) + (Date.now() - d.activeSession.pausedAt);
@@ -2285,10 +2613,6 @@ window.resumeSession = function(){
   save(d);
 };
 
-// Notes are saved to Supabase on a short debounce (not on every keystroke)
-// to avoid hammering writes while typing, and deliberately bypass the
-// auto-rendering save() wrapper so the textarea the user is actively
-// typing into is never overwritten mid-edit.
 let _notesSaveTimer = null;
 window.updateSessionNotes = function(val){
   const d = load();
@@ -2296,26 +2620,37 @@ window.updateSessionNotes = function(val){
   d.activeSession.notes = val;
   localData = d;
   clearTimeout(_notesSaveTimer);
-  _notesSaveTimer = setTimeout(()=>{ saveToSupabase(load()); }, 800);
+  _notesSaveTimer = setTimeout(()=>{ saveToSupabase(load()); _notesSaveTimer = null; }, 800);
 };
 
 function buildFocusDisplay(targets){
   const el = document.getElementById('session-focus-display');
   if(!el) return;
-  if(!targets || !targets.length){
-    el.innerHTML='<div style="font-size:0.8rem;color:var(--muted);font-style:italic">No specific items selected.</div>';
+  const d = load();
+  const sess = d.activeSession;
+  const sid = sess ? sess.subjectId : null;
+  const list = (targets||[]).map(it => normalizeSessionItem(it, sid)).filter(Boolean);
+
+  if(!list.length){
+    el.innerHTML = '<div style="font-size:0.82rem;color:var(--muted);text-align:center">Open session</div>';
     return;
   }
-  el.innerHTML=`<div class="session-field-label" style="color:var(--cyan);margin-bottom:6px">FOCUS — THIS SESSION</div>`+
-    targets.map(t=>`
-      <div style="display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:var(--radius);background:var(--cyan-subtle);border:1px solid var(--cyan-border);margin-bottom:5px">
-        <span style="color:var(--cyan);font-size:0.85rem">◎</span>
-        <span style="flex:1;font-size:0.85rem;color:var(--text)">${esc(t.text)}</span>
-        <span class="sess-item-badge ${t.type}">${t.type}</span>
-      </div>`).join('');
+
+  let html = `<div class="sess-focus-head">
+    <span class="session-field-label" style="margin:0">Selected for this session</span>
+    <span class="ft-count">Locked</span>
+  </div>`;
+  html += list.map(item => `
+    <div class="sess-live-item is-locked">
+      <div class="sess-live-dot-sm" aria-hidden="true"></div>
+      <div class="sess-live-text">${esc(item.text)}</div>
+      <span class="sess-item-badge ${item.kind}">${item.kind}</span>
+    </div>`).join('');
+  el.innerHTML = html;
 }
 
 window.completeSession = function(){
+  if(enforceActiveSessionCap()) return;
   const d = load();
   const sess = d.activeSession;
   if(!sess) return;
@@ -2328,17 +2663,12 @@ window.completeSession = function(){
   }
 
   d.sessions = d.sessions||[];
-  d.sessions.push({
-    id:genId(), date:today(),
-    startTime:new Date(sess.startedAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),
-    subjectId:sess.subjectId, subjectName:sess.subjectName, subjectColor:sess.subjectColor,
-    durationSecs:elapsed,
-    targets:sess.targets||[],
-    notes:sess.notes||''
-  });
+  const saved = finalizeSessionObject(sess, elapsed, false, true);
+  d.sessions.push(saved);
   d.activeSession = null;
+  sessionPickerOpen = false;
   save(d);
-  showToast(`✓ Session saved — ${fmtDuration(elapsed)} of ${sess.subjectName}`,'success');
+  showToast(`Session saved — ${fmtDuration(saved.durationSecs)} · ${saved.subjectName}`,'success');
 };
 
 window.discardSession = function(){
@@ -2346,6 +2676,7 @@ window.discardSession = function(){
   if(!d.activeSession) return;
   if(!confirm('Discard this session? Progress will not be saved.')) return;
   d.activeSession = null;
+  sessionPickerOpen = false;
   save(d);
   showToast('Session discarded','info');
 };
@@ -2357,27 +2688,35 @@ function renderSessionLog(){
   const sessions = (d.sessions||[]).slice().reverse();
 
   if(!sessions.length){
-    el.innerHTML='<div class="empty"><div class="empty-icon"></div><div class="empty-text">No sessions yet. Start one above.</div></div>';
+    el.innerHTML='<div class="empty"><div class="empty-icon"></div><div class="empty-text">No sessions yet. Start one above or from any task.</div></div>';
     return;
   }
-  // Group by date
   const grouped={};
-  sessions.forEach(s=>{ if(!grouped[s.date])grouped[s.date]=[]; grouped[s.date].push(s); });
+  sessions.forEach(s=>{ if(!s||!s.date)return; if(!grouped[s.date])grouped[s.date]=[]; grouped[s.date].push(s); });
 
   let out='';
   Object.keys(grouped).sort((a,b)=>b.localeCompare(a)).forEach(ds=>{
-    const dayTotal=grouped[ds].reduce((sum,s)=>sum+(s.durationSecs||0),0);
-    out+=`<div class="sess-date-row"><span>${fmtDate(ds)}</span><span style="color:var(--green)">${fmtDuration(dayTotal)} total</span></div>`;
-    grouped[ds].forEach(sess=>{
+    const daySessions = grouped[ds];
+    const dayTotal = daySessions.reduce((sum,s)=>sum+(s.durationSecs||0),0);
+    out+=`<div class="sess-date-row"><span>${fmtDate(ds)} · ${daySessions.length} session${daySessions.length===1?'':'s'}</span><span style="color:var(--green)">${fmtDuration(dayTotal)} total</span></div>`;
+    // Compact visual stack bar showing how chunks compounded that day
+    if(daySessions.length > 1){
+      out+=`<div class="sess-stack-strip">${daySessions.slice().reverse().map(s=>`<div class="sess-stack-seg" style="flex:${Math.max(1,s.durationSecs||60)};background:${s.subjectColor||'var(--accent)'}" title="${esc(s.subjectName||'')} · ${fmtDuration(s.durationSecs||0)}"></div>`).join('')}</div>`;
+    }
+    daySessions.forEach(sess=>{
       const tgts=sess.targets||sess.itemsWorked||[];
+      const doneCnt = typeof sess.completedCount === 'number' ? sess.completedCount : tgts.filter(t=>t&&t.completedInSession).length;
+      const metaBits = [sess.startTime||''];
+      if(tgts.length) metaBits.push(`${doneCnt}/${tgts.length} done`);
+      if(sess.autoStoppedAtCap) metaBits.push('8h cap');
       out+=`<div class="session-log-entry">
         <div class="session-log-header">
-          <div class="session-log-dot" style="background:${sess.subjectColor}"></div>
-          <div class="session-log-subject">${esc(sess.subjectName)}</div>
+          <div class="session-log-dot" style="background:${sess.subjectColor||'var(--accent)'}"></div>
+          <div class="session-log-subject">${esc(sess.subjectName||'Session')}</div>
           <div class="session-log-duration">${fmtDuration(sess.durationSecs||0)}</div>
         </div>
-        <div class="session-log-meta">${sess.startTime||''} · ${tgts.length} item${tgts.length!==1?'s':''} planned</div>
-        ${tgts.length?`<div class="session-log-tasks">${tgts.slice(0,5).map(t=>`<span class="session-log-task">${esc(t.text?.length>26?t.text.slice(0,24)+'…':t.text||'')}</span>`).join('')}${tgts.length>5?`<span class="session-log-task">+${tgts.length-5}</span>`:''}</div>`:''}
+        <div class="session-log-meta">${metaBits.filter(Boolean).join(' · ')}</div>
+        ${tgts.length?`<div class="session-log-tasks">${tgts.slice(0,5).map(t=>`<span class="session-log-task${t.completedInSession?' is-done':''}">${t.completedInSession?'✓ ':''}${esc(t.text?.length>26?t.text.slice(0,24)+'…':t.text||'')}</span>`).join('')}${tgts.length>5?`<span class="session-log-task">+${tgts.length-5}</span>`:''}</div>`:''}
       </div>`;
     });
   });
@@ -2394,6 +2733,7 @@ window.renderSessionPanel = function(){
   const disp    = document.getElementById('session-display');
   const pauseBtn = document.getElementById('session-pause-btn');
   const notesEl  = document.getElementById('session-notes-input');
+  const capNote  = document.getElementById('session-cap-note');
 
   if(sess){
     if(setup)   setup.style.display   = 'none';
@@ -2402,18 +2742,19 @@ window.renderSessionPanel = function(){
     const running_ = isActiveSessionRunning(sess);
     if(dot)  dot.classList.toggle('running', running_);
     if(disp){ disp.textContent = fmtDuration(elapsed); disp.classList.toggle('running', running_); }
+    if(capNote) capNote.textContent = sess.subjectName || '';
     updateSessionHintUI(elapsed);
     if(pauseBtn){
-      pauseBtn.textContent = running_ ? '⏸ Pause' : '▶ Resume';
+      pauseBtn.textContent = running_ ? 'Pause' : 'Resume';
       pauseBtn.onclick = running_ ? window.pauseSession : window.resumeSession;
       pauseBtn.classList.toggle('is-paused', !running_);
     }
-    // Never overwrite the textarea while the user is actively typing in it.
     if(notesEl && document.activeElement!==notesEl && notesEl.value !== (sess.notes||'')){
       notesEl.value = sess.notes||'';
     }
     buildFocusDisplay(sess.targets||[]);
   } else {
+    if(capNote) capNote.textContent = '';
     resetSessionUI();
   }
   renderSessionLog();
@@ -2848,12 +3189,6 @@ function computeTodayTargetStats(){
   let pendingTargets = 0, doneToday = 0, totalTargetsToday = 0;
   const overdueTargets = [];
   d.subjects.forEach(s=>{
-    const ftd_today = ((d.fixedTaskDone||{})[tod]||{})[s.id]||{};
-    (d.fixedTasks[s.id]||[]).forEach(ft=>{
-      if(ftd_today[ft.id]) doneToday++; else pendingTargets++;
-    });
-    totalTargetsToday += (d.fixedTasks[s.id]||[]).length;
-
     (d.tasks[s.id]||[]).forEach(t=>{
       // A target counts as "done today" when it was actually finished today
       // (doneDate===tod) — regardless of which day it was originally due.
@@ -2978,7 +3313,13 @@ function renderDiary(){
 }
 window.toggleSubjCard = function(id){ document.getElementById('sc-'+id)?.classList.toggle('open'); };
 
+function _playIconSvg(){
+  return '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+}
+
 function buildGoalsSection(s, goals){
+  const selectOn = subjSelectMode.has(s.id);
+  const picked = subjSelectedItems[s.id] || new Set();
   return `<div class="tasks-section">
     <div class="tasks-header">
       <span class="tasks-label">Goals</span>
@@ -2986,75 +3327,49 @@ function buildGoalsSection(s, goals){
     </div>
     ${goals.length ? goals.map(g=>{
       const od=isOverdue(g.date)&&!g.done;
-      return `<div class="task-row">
-        <div class="task-cb${g.done?' done':''}" onclick="toggleTask('${g.id}')">${g.done?'✓':''}</div>
+      const key='goal:'+g.id;
+      const isSel=picked.has(key);
+      return `<div class="task-row${selectOn&&isSel?' is-picked':''}"${selectOn&&!g.done?` onclick="toggleSubjPickItem('${s.id}','${key}',event)"`:''}>
+        ${selectOn&&!g.done
+          ? `<div class="pick-cb${isSel?' picked':''}">${isSel?'✓':''}</div>`
+          : `<div class="task-cb${g.done?' done':''}" onclick="toggleTask('${g.id}')">${g.done?'✓':''}</div>`}
         <div class="task-body">
           <div class="task-text${g.done?' done':''}">${esc(g.text)}</div>
           ${g.date?`<div class="task-subinfo" style="${od?'color:var(--red)':''}">Due ${fmtDate(g.date)}${od?' · Overdue':''}</div>`:''}
         </div>
         ${g.urgent&&!g.done?'<span class="badge badge-urgent">Urgent</span>':''}
         ${g.done?'<span class="badge badge-done">Done</span>':''}
-        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteTask('${g.id}')" aria-label="Delete goal">×</button>
+        ${!selectOn?`<button type="button" class="btn btn-ghost btn-sm row-del-btn" onclick="deleteTask('${g.id}')" aria-label="Delete goal">×</button>`:''}
       </div>`;
     }).join('') : '<div class="subj-section-empty">No goals yet.</div>'}
-    <div class="add-goal-box">
-      <div class="add-goal-row">
-        <input type="text" id="new-goal-${s.id}" placeholder="" aria-label="New goal" style="flex:1;font-size:0.82rem"
-          onkeydown="if(event.key==='Enter')addGoal('${s.id}')"/>
-        <button type="button" class="btn btn-sm btn-primary" onclick="addGoal('${s.id}')" aria-label="Add goal">+</button>
-      </div>
-      <div class="add-goal-meta">
-        <input type="date" id="new-goal-date-${s.id}" class="add-goal-date" aria-label="Goal due date (optional)"/>
-        <button type="button" id="goal-urgent-${s.id}" class="goal-urgent-pill${goalUrgentMap[s.id]?' on':''}" onclick="toggleGoalUrgent('${s.id}')"><span class="dot"></span>Urgent</button>
-      </div>
-    </div>
   </div>`;
 }
 
 function buildTargetSection(s, todayTasks, doneTasks, tod){
   const visibleRows = todayTasks.filter(t=>!t.done);
+  const selectOn = subjSelectMode.has(s.id);
+  const picked = subjSelectedItems[s.id] || new Set();
   return `<div class="target-section">
     <div class="daily-targets-header">
       <span class="daily-targets-label">Tasks</span>
       <span class="ft-count">${doneTasks}/${todayTasks.length}</span>
     </div>
-    ${visibleRows.length?visibleRows.map(t=>`
-      <div class="target-row${t.date<tod?' carried':''}">
-        <div class="target-cb" onclick="toggleTarget('${s.id}','${t.id}')"></div>
+    ${visibleRows.length?visibleRows.map(t=>{
+      const key='task:'+t.id;
+      const isSel=picked.has(key);
+      return `<div class="target-row${t.date<tod?' carried':''}${selectOn&&isSel?' is-picked':''}"${selectOn?` onclick="toggleSubjPickItem('${s.id}','${key}',event)"`:''}>
+        ${selectOn
+          ? `<div class="pick-cb${isSel?' picked':''}">${isSel?'✓':''}</div>`
+          : `<div class="target-cb" onclick="toggleTarget('${s.id}','${t.id}')"></div>`}
         <div class="target-body">
           <div class="target-text">${esc(t.text)}</div>
           ${t.date<tod?`<div class="target-subinfo">From ${fmtDate(t.date)}</div>`:''}
         </div>
         ${t.date<tod?'<span class="carried-badge">carried</span>':''}
-        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteTarget('${s.id}','${t.id}')" aria-label="Delete task">×</button>
-      </div>`).join('')
-    :`<div class="subj-section-empty">${todayTasks.length?'All tasks done today':'No tasks for today.'}</div>`}
-    <div class="add-target-row">
-      <input type="text" id="new-task-${s.id}" placeholder="" aria-label="New task" style="flex:1;font-size:0.82rem"
-        onkeydown="if(event.key==='Enter')addTarget('${s.id}')"/>
-      <button type="button" class="btn btn-sm btn-primary" onclick="addTarget('${s.id}')" aria-label="Add task">+</button>
-    </div>
-  </div>`;
-}
-
-function buildFtSection(s, fts, ftDoneToday){
-  if(!fts.length && !shownFixedSubjs.has(s.id)) return '';
-  return `<div class="ft-section">
-    <div class="ft-header">
-      <span class="ft-label">Fixed daily</span>
-      <span class="ft-count">${ftDoneToday}/${fts.length}</span>
-    </div>
-    ${fts.map(ft=>{const done=isFTDone(s.id,ft.id);return`
-      <div class="ft-row">
-        <div class="ft-cb${done?' done':''}" onclick="toggleFixedTarget('${s.id}','${ft.id}')">${done?'✓':''}</div>
-        <div class="ft-text${done?' done':''}">${esc(ft.text)}</div>
-        <button type="button" class="btn btn-ghost btn-sm" onclick="deleteFixedTarget('${s.id}','${ft.id}')" aria-label="Delete fixed daily task">×</button>
-      </div>`;}).join('')}
-    <div class="add-ft-row">
-      <input type="text" id="new-ft-${s.id}" placeholder="" aria-label="New fixed daily task" style="flex:1;font-size:0.82rem"
-        onkeydown="if(event.key==='Enter')addFixedTarget('${s.id}')"/>
-      <button type="button" class="btn btn-sm btn-primary" onclick="addFixedTarget('${s.id}')" aria-label="Add fixed daily task">+</button>
-    </div>
+        ${!selectOn?`<button type="button" class="btn btn-ghost btn-sm row-del-btn" onclick="deleteTarget('${s.id}','${t.id}')" aria-label="Delete task">×</button>`:''}
+      </div>`;
+    }).join('')
+    :`<div class="subj-section-empty">${todayTasks.length?'All tasks done':'No open tasks.'}</div>`}
   </div>`;
 }
 
@@ -3064,11 +3379,12 @@ function renderSubjCard(s, d, tod){
   const pct=goals.length?Math.round(doneGoals/goals.length*100):0;
   const todayTasks=(d.tasks[s.id]||[]).filter(t=>t.done?(t.doneDate||t.date)===tod:t.date<=tod).sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);
   const doneTasks=todayTasks.filter(t=>t.done).length;
-  const fts=d.fixedTasks[s.id]||[];
-  const ftDoneToday=fts.filter(ft=>isFTDone(s.id,ft.id)).length;
-  const openTasks = (todayTasks.length - doneTasks) + (fts.length - ftDoneToday);
+  const openTasks = todayTasks.length - doneTasks;
   const openGoals = goals.length - doneGoals;
   const isSkill = s.type === 'skill';
+  const selectOn = subjSelectMode.has(s.id);
+  const pickedCnt = (subjSelectedItems[s.id]||new Set()).size;
+  const hasPickable = (openTasks + openGoals) > 0;
 
   const metaParts = [];
   if(openGoals > 0) metaParts.push(openGoals + 'g');
@@ -3077,7 +3393,16 @@ function renderSubjCard(s, d, tod){
 
   const goalsHtml = buildGoalsSection(s, goals);
   const tasksHtml = buildTargetSection(s, todayTasks, doneTasks, tod);
-  const ftHtml = buildFtSection(s, fts, ftDoneToday);
+
+  const sessionBarHtml = selectOn
+    ? `<div class="subj-session-bar is-selecting">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="toggleSubjSelectMode('${s.id}',event)">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" ${pickedCnt?'':'disabled'} onclick="startSessionFromSelected('${s.id}',event)">${_playIconSvg()}<span>Start session (${pickedCnt})</span></button>
+      </div>`
+    : `<div class="subj-session-bar">
+        ${hasPickable ? `<button type="button" class="btn btn-ghost btn-sm" onclick="toggleSubjSelectMode('${s.id}',event)">Select tasks</button>` : '<span></span>'}
+        <button type="button" class="subj-start-btn" onclick="quickStartSession('${s.id}',[],event)">${_playIconSvg()}<span>Start session</span></button>
+      </div>`;
 
   return `<div class="subj-card${isSkill?' skill-card':''}" id="sc-${s.id}">
     <div class="subj-header" onclick="toggleSubjCard('${s.id}')">
@@ -3092,16 +3417,12 @@ function renderSubjCard(s, d, tod){
           <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','goal',event)">Add goal</button>
           <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','task',event)">Add task</button>
           <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','event',event)">Add event</button>
-          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','fixed',event)">Fixed daily task</button>
-          <div class="subj-menu-sep"></div>
-          <button type="button" class="subj-menu-item" role="menuitem" onclick="subjMenuAction('${s.id}','complete',event)">${isSkill?'Complete skill':'Complete course'}</button>
-          <button type="button" class="subj-menu-item danger" role="menuitem" onclick="subjMenuAction('${s.id}','delete',event)">${isSkill?'Delete skill':'Delete subject'}</button>
         </div>
       </div>
       <span class="subj-chevron">▼</span>
     </div>
     <div class="subj-progress"><div class="subj-progress-fill" style="width:${pct}%;background:${s.color}"></div></div>
-    <div class="subj-tasks">${goalsHtml}${tasksHtml}${ftHtml}</div>
+    <div class="subj-collapse-wrap"><div class="subj-collapse-inner"><div class="subj-tasks">${goalsHtml}${tasksHtml}${sessionBarHtml}</div></div></div>
   </div>`;
 }
 
@@ -3158,26 +3479,7 @@ function buildDayMap(){
     });
   });
 
-  // Fixed daily targets: count as "scheduled" for every day from subject creation to today
-  const todayStr = today();
-  d.subjects.forEach(s=>{
-    const fts = d.fixedTasks[s.id]||[];
-    if(!fts.length) return;
-    const from = s.createdDate || todayStr;
-    let cur = new Date(from+'T00:00:00');
-    const end = new Date(todayStr+'T00:00:00');
-    if(cur > end) return;
-    while(cur <= end){
-      const ds = dateStr(cur);
-      const c = cell(ds);
-      const ftd = ((d.fixedTaskDone||{})[ds]||{})[s.id]||{};
-      fts.forEach(ft=>{
-        c.fixedTotal++;
-        if(ftd[ft.id]){ c.fixedDone++; c.subjects.add(s.id); }
-      });
-      cur.setDate(cur.getDate()+1);
-    }
-  });
+  // Fixed daily quotas removed from UI and analytics.
 
   (d.goals||[]).forEach(t=>{
     if(!t.date) return;
@@ -3928,10 +4230,7 @@ window.openCalDay = function(ds){
   // Fixed targets completed that day
   const ftBySubj = {};
   d.subjects.forEach(s=>{
-    const fts = d.fixedTasks[s.id]||[];
-    if(!fts.length) return;
-    const ftd = ((d.fixedTaskDone||{})[ds]||{})[s.id]||{};
-    ftBySubj[s.id] = {subj:s, fts, ftd};
+    // Fixed daily quotas removed.
   });
   const tasksBySubj = {};
   dayTasks.forEach(t=>{
@@ -3963,7 +4262,6 @@ window.openCalDay = function(ds){
       <div class="cdm-summary-cell"><div class="cdm-summary-val">${totalSecs>0?fmtDuration(totalSecs):'—'}</div><div class="cdm-summary-lbl">Study Time</div></div>
       <div class="cdm-summary-cell"><div class="cdm-summary-val">${sessionCount}</div><div class="cdm-summary-lbl">Sessions</div></div>
       <div class="cdm-summary-cell"><div class="cdm-summary-val${targetsAllDone?' is-positive':''}">${targetsDoneCount}<span style="font-size:0.6em;color:var(--muted)">/${targetsTotalCount}</span></div><div class="cdm-summary-lbl">Tasks Done</div></div>
-      <div class="cdm-summary-cell"><div class="cdm-summary-val${fixedAllDone?' is-positive':''}">${fixedDoneCount}<span style="font-size:0.6em;color:var(--muted)">/${fixedTotalCount}</span></div><div class="cdm-summary-lbl">Fixed Habits</div></div>
     </div>
     ${subjectNamesStudied.length?`<div class="cdm-subj-chips">${subjectNamesStudied.map(s=>`<span class="cdm-subj-chip" style="color:${s.color};background:${s.color}1a;border-color:${s.color}40">${esc(s.name)}</span>`).join('')}</div>`:''}
   `;
@@ -4185,8 +4483,7 @@ function buildHmMap(year, filter, typeFilter){
     });
   }
 
-  // Fixed targets
-  if(wantFixed){
+  if(false){
     d.subjects.forEach(s => {
       if(subjectIds && !subjectIds.has(s.id)) return;
       const fts = d.fixedTasks[s.id] || [];
@@ -4473,13 +4770,14 @@ window.switchTab = function(tab){
   setNavActive(tab);
   setMobNavActive(tab);
   const _vt = document.getElementById('topbar-view-title');
-  if(_vt){ const _names = {diary:'Overview',session:'Focus',calendar:'Records',logbook:'Logbook',settings:'Settings',targets:'Targets',events:'Events'}; _vt.textContent = _names[tab] || 'Diary'; }
+  if(_vt){ const _names = {diary:'Overview',session:'Focus',calendar:'Records',logbook:'Logbook',settings:'Settings',targets:'Tasks',events:'Events'}; _vt.textContent = _names[tab] || 'Diary'; }
   if(tab==='calendar'){ renderRecordsPage(); restoreRecordsSectionPrefs(); }
   if(tab==='logbook'){logbookView='home';renderLogbook();}
   if(tab==='session'){renderSessionPanel();}
   if(tab==='diary'){renderMobileDashboard();}
   if(tab==='targets'){renderMobileTargetsPage();}
   if(tab==='events'){renderMobileEventsPage();}
+  renderLiveSessionBar();
   window.scrollTo({top:0,behavior:'instant'});
 };
 
@@ -4517,8 +4815,232 @@ function renderRecordCycleBar(){
   </div>`;
 }
 
+function buildReportingWeeks(d){
+  const tod = today();
+  const todDt = new Date(tod + 'T00:00:00');
+  const activeSem = (d.semesters||[]).find(s => s && s.status === 'active' && s.actualStartDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualStartDate));
+
+  let rangeStartStr = null;
+  if(activeSem){
+    rangeStartStr = activeSem.actualStartDate;
+  } else {
+    const dates = [];
+    (d.sessions||[]).forEach(s => { if(s && s.date) dates.push(s.date); });
+    (d.goals||[]).forEach(g => { if(g && g.done && (g.doneDate||g.date)) dates.push(g.doneDate||g.date); });
+    Object.values(d.tasks||{}).forEach(list => (list||[]).forEach(t => { if(t && t.done && (t.doneDate||t.date)) dates.push(t.doneDate||t.date); }));
+    dates.sort();
+    if(dates.length) rangeStartStr = dates[0];
+    else {
+      // Default to current Mon-Sun week
+      const dow = (todDt.getDay() + 6) % 7;
+      const mon = new Date(todDt); mon.setDate(todDt.getDate() - dow);
+      rangeStartStr = dateStr(mon);
+    }
+  }
+
+  const weeks = [];
+  let cursor = new Date(rangeStartStr + 'T00:00:00');
+  // Cap if semester starts in the future: still show at least that first week or current week
+  const endLimit = cursor > todDt ? new Date(cursor) : todDt;
+
+  let weekNum = 1;
+  while(cursor <= endLimit && weekNum <= 104){
+    const startDt = new Date(cursor);
+    // Find the Sunday ending this week (Sun=0 -> 0 days to add; Mon=1 -> +6; ... Sat=6 -> +1)
+    const dowFromMon = (startDt.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const daysToSunday = 6 - dowFromMon;
+    const endDt = new Date(startDt);
+    endDt.setDate(startDt.getDate() + daysToSunday);
+
+    const startStr = dateStr(startDt);
+    const endStr = dateStr(endDt);
+    const isCurrent = tod >= startStr && tod <= endStr;
+    weeks.push({
+      weekNum,
+      start: startDt,
+      end: endDt,
+      startStr,
+      endStr,
+      isCurrent,
+      isPartial: startDt.getDay() !== 1, // midweek start (e.g. semester began Wed)
+    });
+
+    // Next week always starts on Monday
+    cursor = new Date(endDt);
+    cursor.setDate(endDt.getDate() + 1);
+    weekNum++;
+  }
+
+  // Show newest week first
+  return weeks.reverse();
+}
+
+function buildSingleWeekBody(d, wk, prevWk){
+  const { start, startStr, endStr } = wk;
+  const sessions = (d.sessions||[]).filter(s=>s&&s.date>=startStr&&s.date<=endStr);
+  const prevSessions = prevWk ? (d.sessions||[]).filter(s=>s&&s.date>=prevWk.startStr&&s.date<=prevWk.endStr) : [];
+  const totalSecs = sessions.reduce((sum,s)=>sum+(s.durationSecs||0),0);
+  const prevSecs = prevSessions.reduce((sum,s)=>sum+(s.durationSecs||0),0);
+  const deltaSecs = totalSecs - prevSecs;
+  const deltaStr = !prevWk
+    ? 'First week'
+    : (prevSecs === 0 && totalSecs === 0
+      ? 'Same as prior week'
+      : (deltaSecs >= 0 ? '+' : '−') + fmtDuration(Math.abs(deltaSecs)) + ' vs prior week');
+
+  let tasksDoneWk = 0;
+  Object.values(d.tasks||{}).forEach(list => (list||[]).forEach(t => {
+    if(t && t.done){
+      const dd = t.doneDate || t.date;
+      if(dd >= startStr && dd <= endStr) tasksDoneWk++;
+    }
+  }));
+  const goalsDoneList = (d.goals||[]).filter(g => g && g.done && (g.doneDate||g.date) >= startStr && (g.doneDate||g.date) <= endStr);
+  const eventsDoneList = (d.events||[]).filter(e => e && e.done && e.date >= startStr && e.date <= endStr);
+
+  let plannedTotal = 0, completedInSessTotal = 0;
+  sessions.forEach(s => {
+    const items = s.targets || [];
+    const p = typeof s.plannedCount === 'number' ? s.plannedCount : items.length;
+    const c = typeof s.completedCount === 'number' ? s.completedCount : items.filter(it=>it&&it.completedInSession).length;
+    plannedTotal += p;
+    completedInSessTotal += c;
+  });
+  const hitRate = plannedTotal > 0 ? Math.round((completedInSessTotal / plannedTotal) * 100) + '%' : '—';
+  const totalHrs = totalSecs / 3600;
+  const pace = totalHrs >= 0.25 ? ((tasksDoneWk + goalsDoneList.length) / totalHrs).toFixed(1) + '/hr' : '—';
+  const avgLen = sessions.length ? fmtDuration(Math.round(totalSecs / sessions.length)) : '—';
+
+  // Always show day bars covering this week's actual dates (midweek start..Sun for week 1, Mon..Sun after)
+  const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const days = [];
+  let maxDaySecs = 1800;
+  const cur = new Date(start);
+  while(dateStr(cur) <= endStr){
+    const ds = dateStr(cur);
+    const daySess = sessions.filter(s=>s.date===ds);
+    const secs = daySess.reduce((sum,s)=>sum+(s.durationSecs||0),0);
+    if(secs > maxDaySecs) maxDaySecs = secs;
+    days.push({ name: dayNames[cur.getDay()], ds, secs, daySess, isToday: ds === today() });
+    cur.setDate(cur.getDate() + 1);
+  }
+
+  const bySubj = {};
+  sessions.forEach(s => {
+    const sid = s.subjectId || s.subjectName || 'general';
+    if(!bySubj[sid]) bySubj[sid] = { name: s.subjectName || 'Subject', color: s.subjectColor || 'var(--accent)', secs: 0, count: 0, done: 0 };
+    bySubj[sid].secs += (s.durationSecs||0);
+    bySubj[sid].count += 1;
+    bySubj[sid].done += (typeof s.completedCount === 'number' ? s.completedCount : (s.targets||[]).filter(t=>t&&t.completedInSession).length);
+  });
+  const subjRows = Object.values(bySubj).sort((a,b)=>b.secs-a.secs);
+  const maxSubjSecs = subjRows.length ? Math.max(1, subjRows[0].secs) : 1;
+
+  return {
+    totalSecs,
+    sessionCount: sessions.length,
+    hitRate,
+    html: `
+      <div class="wr-kpi-grid">
+        <div class="wr-kpi">
+          <span class="wr-kpi-lbl">Study time</span>
+          <span class="wr-kpi-val">${totalSecs ? fmtDuration(totalSecs) : '0m'}</span>
+          <span class="wr-kpi-sub">${deltaStr}</span>
+        </div>
+        <div class="wr-kpi">
+          <span class="wr-kpi-lbl">Sessions</span>
+          <span class="wr-kpi-val">${sessions.length}</span>
+          <span class="wr-kpi-sub">Avg ${avgLen}</span>
+        </div>
+        <div class="wr-kpi">
+          <span class="wr-kpi-lbl">Finished</span>
+          <span class="wr-kpi-val">${tasksDoneWk + goalsDoneList.length}</span>
+          <span class="wr-kpi-sub">${tasksDoneWk} task${tasksDoneWk===1?'':'s'} · ${goalsDoneList.length} goal${goalsDoneList.length===1?'':'s'}</span>
+        </div>
+        <div class="wr-kpi">
+          <span class="wr-kpi-lbl">Efficiency</span>
+          <span class="wr-kpi-val">${hitRate}</span>
+          <span class="wr-kpi-sub">${plannedTotal ? `${completedInSessTotal}/${plannedTotal} session tasks · ${pace}` : `Pace ${pace}`}</span>
+        </div>
+      </div>
+
+      <div class="wr-block">
+        <div class="wr-block-title">Daily effort stack</div>
+        <div class="wr-bars" style="grid-template-columns:repeat(${days.length},minmax(0,1fr))">
+          ${days.map(day => {
+            const pct = day.secs ? Math.max(6, Math.round((day.secs / maxDaySecs) * 100)) : 0;
+            const chunks = day.daySess.map(s => `<span class="wr-bar-seg" style="flex:${Math.max(1,s.durationSecs||60)};background:${s.subjectColor||'var(--accent)'}" title="${esc(s.subjectName||'')} · ${fmtDuration(s.durationSecs||0)}"></span>`).join('');
+            return `<div class="wr-day-col${day.isToday?' is-today':''}" title="${day.name} ${fmtDate(day.ds)} · ${day.secs ? fmtDuration(day.secs) : '0m'} (${day.daySess.length} session${day.daySess.length===1?'':'s'})">
+              <div class="wr-day-val">${day.secs ? (day.secs >= 3600 ? (day.secs/3600).toFixed(1)+'h' : Math.round(day.secs/60)+'m') : ''}</div>
+              <div class="wr-bar-track"><div class="wr-bar-stack" style="height:${pct}%">${chunks}</div></div>
+              <div class="wr-day-lbl">${day.name}</div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+
+      ${subjRows.length ? `<div class="wr-block">
+        <div class="wr-block-title">By subject</div>
+        <div class="wr-subj-list">
+          ${subjRows.map(r => `<div class="wr-subj-row">
+            <div class="wr-subj-meta">
+              <span class="subj-dot" style="background:${r.color}"></span>
+              <span class="wr-subj-name">${esc(r.name)}</span>
+              <span class="wr-subj-stats">${r.count} session${r.count===1?'':'s'}${r.done ? ` · ${r.done} done` : ''} · ${fmtDuration(r.secs)}</span>
+            </div>
+            <div class="wr-subj-track"><div class="wr-subj-fill" style="width:${Math.round((r.secs/maxSubjSecs)*100)}%;background:${r.color}"></div></div>
+          </div>`).join('')}
+        </div>
+      </div>` : `<div class="wr-empty">No sessions logged in this week.</div>`}
+
+      ${(goalsDoneList.length || eventsDoneList.length) ? `<div class="wr-block">
+        <div class="wr-block-title">Completed goals &amp; events</div>
+        <div class="wr-done-list">
+          ${goalsDoneList.map(g => `<div class="wr-done-row"><span class="wr-done-check">✓</span><span>${esc(g.text)}</span><span class="wr-done-tag">goal</span></div>`).join('')}
+          ${eventsDoneList.map(e => `<div class="wr-done-row"><span class="wr-done-check">✓</span><span>${esc(e.text)}</span><span class="wr-done-tag">event</span></div>`).join('')}
+        </div>
+      </div>` : ''}`
+  };
+}
+
+function renderWeeklyReport(){
+  const el = document.getElementById('weekly-report-body');
+  if(!el) return;
+  const d = load();
+  const weeks = buildReportingWeeks(d); // newest first
+  const cntEl = document.getElementById('wr-total-weeks');
+  if(cntEl) cntEl.textContent = `${weeks.length} week${weeks.length===1?'':'s'}`;
+
+  el.innerHTML = `<div class="wr-list">${weeks.map((wk, idx) => {
+    const prevWk = (idx + 1 < weeks.length) ? weeks[idx + 1] : null;
+    const built = buildSingleWeekBody(d, wk, prevWk);
+    const title = wk.isCurrent
+      ? `Week ${wk.weekNum} · This week`
+      : `Week ${wk.weekNum}`;
+    const rangeTxt = `${fmtDate(wk.startStr)} – ${fmtDate(wk.endStr)}`;
+    const openAttr = idx === 0 ? ' open' : '';
+    return `<details class="wr-week-card"${openAttr}>
+      <summary class="wr-week-summary">
+        <div class="wr-week-sum-left">
+          <span class="wr-week-sum-title">${title}</span>
+          <span class="wr-week-sum-range">${rangeTxt}</span>
+        </div>
+        <div class="wr-week-sum-right">
+          <span class="wr-week-sum-stat">${built.totalSecs ? fmtDuration(built.totalSecs) : '0m'}</span>
+          <span class="wr-week-sum-dot" aria-hidden="true">·</span>
+          <span class="wr-week-sum-stat">${built.sessionCount} sess</span>
+          ${built.hitRate !== '—' ? `<span class="wr-week-sum-dot" aria-hidden="true">·</span><span class="wr-week-sum-stat">${built.hitRate}</span>` : ''}
+          <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </div>
+      </summary>
+      <div class="wr-week-body">${built.html}</div>
+    </details>`;
+  }).join('')}</div>`;
+}
+
 function renderRecordsPage(){
   renderRecordCycleBar();
+  renderWeeklyReport();
   renderCal();
   buildHmFilterOptions();
   renderYearHeatmap(hmYear);
@@ -4820,10 +5342,7 @@ function renderMobileTargetsPage(){
 
   const items = [];
   d.subjects.forEach(s=>{
-    const ftd = ((d.fixedTaskDone||{})[tod]||{})[s.id]||{};
-    (d.fixedTasks[s.id]||[]).forEach(ft=>{
-      if(!ftd[ft.id]) items.push({kind:'ft', subjId:s.id, itemId:ft.id, text:ft.text, color:s.color, subjName:s.name, overdue:false});
-    });
+    // Fixed daily quotas removed.
     (d.tasks[s.id]||[]).forEach(t=>{
       if(!t.done && t.date<=tod) items.push({kind:'t', subjId:s.id, itemId:t.id, text:t.text, color:s.color, subjName:s.name, overdue:t.date<tod});
     });
@@ -5037,6 +5556,7 @@ function renderAll(){
   _safeRender('renderMobileEventsPage', renderMobileEventsPage);
   _safeRender('renderGlobalInactivityStrip', renderGlobalInactivityStrip);
   if(typeof renderSessionPanel==="function") _safeRender('renderSessionPanel', renderSessionPanel);
+  _safeRender('renderLiveSessionBar', renderLiveSessionBar);
   openIds.forEach(id=>{document.getElementById('sc-'+id)?.classList.add('open');});
   const activeEl = document.querySelector('.panel.active');
   const activePanel = activeEl ? activeEl.id.replace('panel-','') : null;
@@ -5084,9 +5604,7 @@ function renderNavSubjects(){
 
   function buildItem(s){
     const todayTargets=(d.tasks[s.id]||[]).filter(t=>t.date<=tod&&!t.done);
-    const fts=d.fixedTasks[s.id]||[];
-    const ftDone=fts.filter(ft=>isFTDone(s.id,ft.id)).length;
-    const pendingCount=todayTargets.length+(fts.length-ftDone);
+    const pendingCount=todayTargets.length;
     return `<div class="nav-subject-item" onclick="openSubjectTargetsPopup('${s.id}')" style="cursor:pointer;justify-content:space-between">
       <div style="display:flex;align-items:center;gap:9px;min-width:0">
         <div style="width:7px;height:7px;border-radius:50%;background:${s.color};flex-shrink:0"></div>
@@ -5125,10 +5643,7 @@ window.openSubjectTargetsPopup = function(subjId){
 
   let body=`<div style="font-family:'Syne',sans-serif;font-size:0.7rem;color:${s.color};font-weight:700;margin-bottom:10px">${esc(s.name)}</div>`;
 
-  if(fts.length){
-    body+=`<div class="cdm-section-label" style="color:var(--amber)">★ Fixed Daily (${fts.filter(ft=>isFTDone(s.id,ft.id)).length}/${fts.length} done)</div>`;
-    body+=fts.map(ft=>{const done=isFTDone(s.id,ft.id);return`<div class="cdm-row"><span class="cdm-cb ${done?'done':''}">${done?'✓':'○'}</span><span class="cdm-text ${done?'done':''}">${esc(ft.text)}</span></div>`;}).join('');
-  }
+  // Fixed daily quotas removed.
 
   if(todayTargets.length){
     const doneCount=todayTargets.filter(t=>t.done).length;
@@ -5350,7 +5865,7 @@ if(document.readyState==='loading'){
       </button>
 
       <button type="button" class="topnav-avatar-btn" id="btn-account-pop" onclick="toggleTopPopover('account')" aria-label="Account menu" aria-expanded="false">
-        <span id="nav-avatar">U</span>
+        <span id="nav-avatar" class="user-mark-wrap"><svg class="user-mark-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="9.2" r="3.4" stroke="currentColor" stroke-width="1.6"/><path d="M5.6 19.2c1.2-3.2 3.6-4.7 6.4-4.7s5.2 1.5 6.4 4.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="18.2" cy="6.2" r="1.7" fill="var(--accent)"/></svg></span>
       </button>
 
       <!-- Subjects popover -->
@@ -5374,7 +5889,7 @@ if(document.readyState==='loading'){
         </div>
         <div class="nav-footer">
           <button type="button" id="notif-btn" class="notif-toggle-btn" onclick="requestNotifPermission()" title="Enable push notifications"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg><span>Enable notifications</span></button>
-          <button type="button" class="mob-settings-signout" onclick="doLogout()" style="min-height:36px;font-size:0.82rem">Sign out</button>
+          <button type="button" class="pop-signout-btn" onclick="doLogout()">Sign out</button>
         </div>
       </div>
     </div>
@@ -5419,6 +5934,8 @@ if(document.readyState==='loading'){
       <span class="mob-sync-dot" title="Synced"></span>
     </div>
   </header>
+
+<div id="live-session-bar" class="live-session-bar" role="status" aria-live="polite"></div>
 
 <div class="page-wrap">
 
@@ -5545,7 +6062,6 @@ if(document.readyState==='loading'){
             <option value="all">All Activity</option>
             <option value="sessions">Sessions Only</option>
             <option value="targets">Tasks Only</option>
-            <option value="fixed">Fixed Habits Only</option>
           </select>
         </div>
         <div class="hm-stats-row" id="hm-stats-row" style="margin-top:var(--s3)"></div>
@@ -5582,6 +6098,15 @@ if(document.readyState==='loading'){
         <div class="an-stat-grid" id="an-stat-grid" style="margin-top:var(--s3)"></div>
       </div>
       <button type="button" class="rec-toggle-btn" id="an-expand-btn" onclick="toggleAnalyticsDetail()" aria-expanded="false"><span>View all stats</span><svg class="rec-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    </div>
+
+    <!-- ── WEEKLY REPORT SECTION ── -->
+    <div class="rec-section" id="weekly-report-section">
+      <div class="rec-section-head">
+        <div class="rec-section-title">Weekly reports</div>
+        <span class="wr-count-lbl" id="wr-total-weeks"></span>
+      </div>
+      <div id="weekly-report-body"></div>
     </div>
 
     <!-- ── CHARTS SECTION — collapsed by default ── -->
@@ -5653,6 +6178,7 @@ if(document.readyState==='loading'){
         <span class="session-timer-label">Session timer</span>
         <span class="session-timer-dot" id="session-dot"></span>
         <span class="session-timer-display" id="session-display">00:00</span>
+        <span class="session-cap-note" id="session-cap-note"></span>
         
       </div>
 
@@ -5667,13 +6193,7 @@ if(document.readyState==='loading'){
           </div>
           <button class="session-start-btn" id="session-start-btn" onclick="startSession()"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Start</span></button>
         </div>
-        <!-- Checklist of pending items (shown after subject chosen) -->
-        <div id="session-items-wrap" style="display:none;margin-top:1.1rem">
-          <div class="session-field-label" style="margin-bottom:var(--s2)">
-            Select tasks to focus on <span style="color:var(--muted);font-weight:400;text-transform:none;letter-spacing:0">(optional)</span>
-          </div>
-          <div id="session-items-list"></div>
-        </div>
+        <div class="session-idle-hint">Select tasks inside a subject on Overview to link them to a session, or start an open session above.</div>
       </div>
 
       <!-- RUNNING: focus list + Complete / Discard -->
@@ -5710,7 +6230,7 @@ if(document.readyState==='loading'){
   <div id="panel-settings" class="panel">
     <div class="mob-settings-wrap">
       <div class="mob-card mob-settings-account">
-        <div class="mob-settings-avatar" id="settings-avatar">U</div>
+        <div class="mob-settings-avatar" id="settings-avatar"><svg class="user-mark-svg" viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true"><circle cx="12" cy="9.2" r="3.4" stroke="currentColor" stroke-width="1.6"/><path d="M5.6 19.2c1.2-3.2 3.6-4.7 6.4-4.7s5.2 1.5 6.4 4.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="18.2" cy="6.2" r="1.7" fill="var(--accent)"/></svg></div>
         <div class="mob-settings-email" id="settings-email"></div>
       </div>
 
@@ -5755,6 +6275,36 @@ if(document.readyState==='loading'){
 </nav>
 
 </div></div></div>
+
+<!-- ── SUBJECT ITEM MODAL (Goal / Task / Fixed daily — single add path) ── -->
+<div id="subj-item-modal" style="position:fixed;inset:0;background:var(--scrim-modal);z-index:500;display:none;align-items:center;justify-content:center;pointer-events:all;" onclick="if(event.target===this)closeSubjItemModal()">
+  <div class="modal-box" style="max-width:420px;width:92%">
+    <div class="modal-header">
+      <h3 class="modal-title" id="subj-item-modal-title">Add item</h3>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="closeSubjItemModal()" aria-label="Close">×</button>
+    </div>
+    <input type="hidden" id="subj-item-sid" value=""/>
+    <input type="hidden" id="subj-item-kind" value="task"/>
+    <div style="display:flex;flex-direction:column;gap:var(--s3)">
+      <div style="font-size:0.84rem;color:var(--text-soft)" id="subj-item-subj-label"></div>
+      <div class="form-group" style="margin:0">
+        <label class="form-label" id="subj-item-input-label" for="subj-item-text">Title</label>
+        <input type="text" id="subj-item-text" placeholder="" onkeydown="if(event.key==='Enter')submitSubjItem()"/>
+      </div>
+      <div id="subj-item-goal-extras" style="display:none;flex-direction:column;gap:var(--s2)">
+        <div class="form-group" style="margin:0">
+          <label class="form-label" for="subj-item-date">Due date (optional)</label>
+          <input type="date" id="subj-item-date" style="width:100%;box-sizing:border-box"/>
+        </div>
+        <button type="button" id="subj-item-urgent" data-urgent="0" class="goal-urgent-pill" style="align-self:flex-start" onclick="toggleSubjItemUrgent()"><span class="dot"></span>Mark urgent</button>
+      </div>
+      <div style="display:flex;gap:var(--s2);margin-top:var(--s2)">
+        <button type="button" class="btn btn-ghost" onclick="closeSubjItemModal()" style="flex:1">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="submitSubjItem()" style="flex:1">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- ── SUBJECT EVENT MODAL ── -->
 <div id="subj-event-modal" style="position:fixed;inset:0;background:var(--scrim-modal);z-index:500;display:none;align-items:center;justify-content:center;pointer-events:all;" onclick="if(event.target===this)closeSubjEventModal()">
@@ -5875,7 +6425,7 @@ if(document.readyState==='loading'){
 <!-- ── INLINE SERVICE WORKER ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v12';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
+  const swCode = `const CACHE='study-diary-v14';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
   const blob = new Blob([swCode], {type:'application/javascript'});
   const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){

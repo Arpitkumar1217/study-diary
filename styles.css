@@ -4196,3 +4196,420 @@ body{overflow-x:clip;}
 .sess-item-badge.goal{background:var(--accent-wash);color:var(--accent);}
 .sess-item-badge.task{background:var(--surface3);color:var(--text-soft);}
 
+
+/* ════════════════════════════════════════════════════════════
+   v7 — Clean Subject Cards, 1-Tap Start, Multi-Select,
+   Interactive Focus Session, Live Bar & Weekly Report
+   ════════════════════════════════════════════════════════════ */
+
+/* Subtle live session bar across tabs (hidden when on Focus or idle) */
+.live-session-bar{
+  display:none;
+  position:relative;
+  align-items:center;justify-content:space-between;gap:var(--s3);
+  padding:8px var(--s6);
+  background:var(--surface);
+  border-bottom:1px solid var(--border2);
+  font-size:0.82rem;
+}
+.live-session-bar.visible{display:flex;}
+.live-sess-left{
+  display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;flex:1;
+}
+.live-sess-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;}
+.live-sess-dot.running{animation:pulse 1.8s ease-in-out infinite;}
+.live-sess-subj{font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.live-sess-timer{font-family:var(--font-mono);color:var(--accent);font-variant-numeric:tabular-nums;flex-shrink:0;}
+.live-sess-actions{display:flex;align-items:center;gap:6px;flex-shrink:0;}
+.live-sess-btn{
+  appearance:none;background:transparent;border:1px solid var(--border2);
+  color:var(--text-soft);font-family:var(--font-sans);font-size:0.76rem;font-weight:500;
+  padding:4px 10px;border-radius:var(--radius-xs);cursor:pointer;min-height:28px;
+}
+.live-sess-btn:hover{background:var(--surface2);color:var(--text);}
+.live-sess-btn.is-open{border-color:var(--accent-border);color:var(--accent);}
+.live-sess-cap-track{
+  position:absolute;left:0;right:0;bottom:0;height:2px;background:transparent;pointer-events:none;
+}
+.live-sess-cap-fill{height:100%;background:var(--accent);opacity:0.65;transition:opacity 0.2s var(--ease);}
+
+/* Discreet row play button & multi-select checkbox inside subject cards */
+.row-play-btn{
+  appearance:none;background:transparent;border:1px solid transparent;
+  width:26px;height:26px;border-radius:var(--radius-xs);
+  color:var(--muted);cursor:pointer;flex-shrink:0;
+  display:inline-flex;align-items:center;justify-content:center;
+  transition:background-color 0.14s var(--ease),color 0.14s var(--ease),border-color 0.14s var(--ease);
+}
+.row-play-btn:hover{
+  background:var(--accent-wash);border-color:var(--accent-border);color:var(--accent);
+}
+.row-del-btn{opacity:0.45;}
+.row-del-btn:hover{opacity:1;color:var(--red)!important;}
+.pick-cb{
+  width:16px;height:16px;border-radius:50%;
+  border:1.5px solid var(--border3);
+  display:flex;align-items:center;justify-content:center;
+  font-size:9px;color:transparent;flex-shrink:0;
+  transition:background-color 0.12s var(--ease),border-color 0.12s var(--ease);
+}
+.pick-cb.picked{
+  background:var(--accent);border-color:var(--accent);color:var(--ink-on-amber);
+}
+.task-row.is-picked,.target-row.is-picked,.ft-row.is-picked{
+  background:var(--accent-wash)!important;cursor:pointer;
+}
+
+/* Single calm Session bar at bottom of opened subject card */
+.subj-session-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--s2);
+  padding:8px var(--s2) 2px;
+  border-top:1px solid var(--border);
+  margin-top:2px;
+}
+.subj-start-btn{
+  appearance:none;background:var(--surface3);border:1px solid var(--border2);
+  color:var(--text);font-family:var(--font-sans);font-size:0.78rem;font-weight:500;
+  padding:6px 12px;border-radius:var(--radius-xs);cursor:pointer;
+  display:inline-flex;align-items:center;gap:6px;min-height:32px;
+  transition:background-color 0.14s var(--ease),border-color 0.14s var(--ease),color 0.14s var(--ease);
+}
+.subj-start-btn:hover{
+  background:var(--accent-wash);border-color:var(--accent-border);color:var(--accent);
+}
+.subj-session-bar .btn-primary{display:inline-flex;align-items:center;gap:6px;}
+
+/* Interactive running Focus session items */
+.session-cap-note{
+  font-size:0.72rem;color:var(--muted);margin-top:4px;font-family:var(--font-mono);
+}
+.sess-focus-head{
+  display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;
+}
+.sess-live-item{
+  display:flex;align-items:center;gap:10px;
+  padding:10px 12px;margin-bottom:6px;
+  border-radius:var(--radius-sm);
+  background:var(--well);border:1px solid var(--border2);
+  cursor:pointer;
+  transition:background-color 0.14s var(--ease),border-color 0.14s var(--ease);
+}
+.sess-live-item:hover{background:var(--surface2);border-color:var(--border3);}
+.sess-live-item.done{opacity:0.6;}
+.sess-live-cb{
+  width:18px;height:18px;border-radius:5px;flex-shrink:0;
+  border:1.5px solid var(--border3);
+  display:flex;align-items:center;justify-content:center;
+  font-size:10px;color:transparent;
+}
+.sess-live-cb.done{
+  background:var(--accent);border-color:var(--accent);color:var(--ink-on-amber);
+}
+.sess-live-text{flex:1;min-width:0;font-size:0.86rem;color:var(--text);}
+.sess-live-text.done{text-decoration:line-through;color:var(--muted);}
+.sess-mid-add-wrap{margin-top:8px;}
+.sess-mid-picker{
+  margin-top:6px;display:flex;flex-direction:column;gap:4px;
+  padding:6px;background:var(--well);border:1px solid var(--border);border-radius:var(--radius-sm);
+}
+.sess-mid-pick-row{
+  appearance:none;background:transparent;border:none;width:100%;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:7px 8px;border-radius:var(--radius-xs);
+  color:var(--text-soft);font-family:var(--font-sans);font-size:0.82rem;text-align:left;cursor:pointer;
+}
+.sess-mid-pick-row:hover{background:var(--surface2);color:var(--text);}
+
+/* Session history daily compound stack strip */
+.sess-stack-strip{
+  display:flex;gap:3px;height:6px;border-radius:4px;overflow:hidden;
+  margin:4px 0 8px;background:var(--well);
+}
+.sess-stack-seg{height:100%;border-radius:2px;min-width:4px;}
+.session-log-task.is-done{color:var(--accent);border-color:var(--accent-border);}
+
+/* ── WEEKLY REPORT (Records) ── */
+.wr-nav{display:flex;align-items:center;gap:8px;}
+.wr-week-lbl{
+  font-family:var(--font-mono);font-size:0.78rem;color:var(--text-soft);
+  white-space:nowrap;min-width:128px;text-align:center;
+}
+.wr-kpi-grid{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  border-top:1px solid var(--border);border-bottom:1px solid var(--border);
+  margin:var(--s3) 0 var(--s5);
+}
+.wr-kpi{
+  padding:var(--s4);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;gap:4px;min-width:0;
+}
+.wr-kpi:first-child{padding-left:0;}
+.wr-kpi:last-child{border-right:none;}
+.wr-kpi-lbl{font-size:0.74rem;color:var(--muted);}
+.wr-kpi-val{font-size:1.45rem;font-weight:500;color:var(--text);letter-spacing:-0.025em;font-variant-numeric:tabular-nums;}
+.wr-kpi-sub{font-size:0.72rem;color:var(--muted);}
+.wr-block{margin-bottom:var(--s5);}
+.wr-block:last-child{margin-bottom:0;}
+.wr-block-title{font-size:0.78rem;font-weight:500;color:var(--text-soft);margin-bottom:var(--s3);}
+.wr-bars{
+  display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:var(--s2);
+  align-items:end;height:124px;
+}
+.wr-day-col{
+  display:flex;flex-direction:column;align-items:center;gap:6px;height:100%;
+}
+.wr-day-val{
+  font-family:var(--font-mono);font-size:0.68rem;color:var(--muted);
+  height:14px;line-height:14px;white-space:nowrap;
+}
+.wr-bar-track{
+  flex:1;width:100%;max-width:44px;
+  display:flex;align-items:flex-end;justify-content:center;
+  background:var(--well);border-radius:4px;overflow:hidden;
+}
+.wr-bar-stack{
+  width:100%;display:flex;flex-direction:column-reverse;gap:2px;
+}
+.wr-bar-seg{display:block;width:100%;min-height:4px;border-radius:2px;}
+.wr-day-lbl{
+  font-family:var(--font-mono);font-size:0.7rem;color:var(--muted);
+}
+.wr-day-col.is-today .wr-day-lbl{color:var(--accent);font-weight:500;}
+.wr-subj-list{display:flex;flex-direction:column;gap:10px;}
+.wr-subj-meta{display:flex;align-items:center;gap:8px;font-size:0.82rem;margin-bottom:4px;}
+.wr-subj-name{flex:1;min-width:0;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.wr-subj-stats{font-family:var(--font-mono);font-size:0.72rem;color:var(--muted);flex-shrink:0;}
+.wr-subj-track{height:4px;background:var(--well);border-radius:2px;overflow:hidden;}
+.wr-subj-fill{height:100%;border-radius:2px;}
+.wr-done-list{display:flex;flex-direction:column;gap:6px;}
+.wr-done-row{
+  display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-soft);
+  padding:4px 0;border-bottom:1px solid var(--border);
+}
+.wr-done-row:last-child{border-bottom:none;}
+.wr-done-check{color:var(--accent);font-size:0.78rem;}
+.wr-done-tag{
+  margin-left:auto;font-family:var(--font-mono);font-size:0.68rem;color:var(--muted);
+}
+.wr-empty{font-size:0.82rem;color:var(--muted);padding:var(--s2) 0;}
+
+@media(max-width:768px){
+  .live-session-bar{padding:8px var(--s4);}
+  .wr-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));}
+  .wr-kpi:nth-child(2){border-right:none;}
+  .wr-kpi:nth-child(1),.wr-kpi:nth-child(2){border-bottom:1px solid var(--border);}
+  .wr-kpi:nth-child(odd){padding-left:0;}
+  .wr-week-lbl{min-width:auto;font-size:0.72rem;}
+  .row-del-btn{opacity:0.7;}
+}
+
+/* ════════════════════════════════════════════════════════════
+   v8 — Minimal User Mark, Expandable Weekly Reports, Locked
+   Focus Tasks & 21st.dev-inspired Fluid Motion System
+   ════════════════════════════════════════════════════════════ */
+
+:root{
+  --ease-fluid:cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast:140ms;
+  --dur-mid:220ms;
+  --dur-slow:280ms;
+}
+
+/* Keyframes (GPU-composited transform + opacity only) */
+@keyframes sd-panel-in{
+  from{opacity:0;transform:translateY(8px);}
+  to{opacity:1;transform:translateY(0);}
+}
+@keyframes sd-pop-in{
+  from{opacity:0;transform:translateY(-4px) scale(0.97);}
+  to{opacity:1;transform:translateY(0) scale(1);}
+}
+@keyframes sd-modal-in{
+  from{opacity:0;transform:translateY(10px) scale(0.98);}
+  to{opacity:1;transform:translateY(0) scale(1);}
+}
+@keyframes sd-backdrop-in{
+  from{opacity:0;}
+  to{opacity:1;}
+}
+@keyframes sd-check-pop{
+  0%{transform:scale(0.84);}
+  60%{transform:scale(1.08);}
+  100%{transform:scale(1);}
+}
+@keyframes sd-reveal-down{
+  from{opacity:0;transform:translateY(-4px);}
+  to{opacity:1;transform:translateY(0);}
+}
+
+/* Smooth panel navigation (Overview <-> Focus <-> Records <-> Logbook <-> Settings) */
+.panel.active{
+  animation:sd-panel-in var(--dur-mid) var(--ease-fluid) both;
+}
+.ov-tab-pane.active{
+  animation:sd-panel-in 180ms var(--ease-fluid) both;
+}
+
+/* Smooth CSS Grid 0fr -> 1fr accordion for Subject Cards (no jump, no max-height hack!) */
+.subj-collapse-wrap{
+  display:grid;
+  grid-template-rows:0fr;
+  opacity:0;
+  transition:grid-template-rows var(--dur-slow) var(--ease-fluid), opacity 180ms var(--ease-fluid);
+}
+.subj-card.open .subj-collapse-wrap{
+  grid-template-rows:1fr;
+  opacity:1;
+}
+.subj-collapse-inner{
+  overflow:hidden;
+  min-height:0;
+}
+.subj-card .subj-tasks{
+  display:flex!important;
+  flex-direction:column;
+  gap:var(--s2);
+  padding:var(--s2);
+}
+.subj-chevron{
+  transition:transform var(--dur-mid) var(--ease-fluid)!important;
+}
+.subj-card{
+  transition:border-color var(--dur-fast) var(--ease-fluid), background-color var(--dur-fast) var(--ease-fluid), box-shadow var(--dur-mid) var(--ease-fluid);
+}
+
+/* Smooth popovers, corner menu & modals */
+.topnav-popover.open{
+  animation:sd-pop-in 160ms var(--ease-fluid) both;
+  transform-origin:top right;
+}
+.subj-corner-menu.open{
+  animation:sd-pop-in 150ms var(--ease-fluid) both;
+  transform-origin:top right;
+}
+[id$="-modal"][style*="flex"],
+#cal-day-modal[style*="flex"],
+#completed-modal[style*="flex"]{
+  animation:sd-backdrop-in 160ms var(--ease-fluid) both;
+}
+[id$="-modal"][style*="flex"] .modal-box,
+#cal-day-modal[style*="flex"] .modal-box,
+#completed-modal[style*="flex"] .modal-box{
+  animation:sd-modal-in 210ms var(--ease-fluid) both;
+}
+
+/* Fluid button & checkbox tactile feedback */
+.btn,.subj-start-btn,.live-sess-btn,.ov-tab-btn,.desktop-nav .nav-item,.lb-ledger-card{
+  transition:background-color var(--dur-fast) var(--ease-fluid), border-color var(--dur-fast) var(--ease-fluid), color var(--dur-fast) var(--ease-fluid), transform 110ms var(--ease-fluid), opacity var(--dur-fast) var(--ease-fluid);
+}
+.btn:active,.subj-start-btn:active,.live-sess-btn:active,.lb-ledger-card:active{
+  transform:scale(0.975);
+}
+.task-cb.done,.target-cb.done,.event-cb.done,.pick-cb.picked{
+  animation:sd-check-pop 190ms var(--ease-fluid);
+}
+
+/* Custom minimal user profile mark & dark popover sign out button */
+.user-mark-wrap{
+  display:inline-flex;align-items:center;justify-content:center;
+  color:var(--text-soft);
+}
+.topnav-avatar-btn:hover .user-mark-wrap,
+.topnav-avatar-btn.open .user-mark-wrap{
+  color:var(--text);
+}
+.user-mark-svg{display:block;}
+.pop-signout-btn{
+  appearance:none;width:100%;min-height:36px;padding:0 var(--s3);
+  border-radius:var(--radius-sm);
+  border:1px solid var(--border2);
+  background:var(--surface2);
+  color:var(--text-soft);
+  font-family:var(--font-sans);font-size:0.82rem;font-weight:500;
+  cursor:pointer;
+  transition:background-color var(--dur-fast) var(--ease-fluid), border-color var(--dur-fast) var(--ease-fluid), color var(--dur-fast) var(--ease-fluid);
+}
+.pop-signout-btn:hover{
+  background:var(--red-subtle);border-color:var(--red-border);color:var(--red);
+}
+
+/* Locked read-only Focus session items & calm idle hint */
+.sess-live-item.is-locked{
+  cursor:default;
+}
+.sess-live-item.is-locked:hover{
+  background:var(--well);border-color:var(--border2);
+}
+.sess-live-dot-sm{
+  width:6px;height:6px;border-radius:50%;background:var(--accent);flex-shrink:0;
+}
+.session-idle-hint{
+  margin-top:var(--s4);
+  font-size:0.8rem;color:var(--muted);text-align:center;line-height:1.5;
+}
+
+/* Compact expandable Weekly Report cards inside Records */
+.wr-count-lbl{
+  font-family:var(--font-mono);font-size:0.74rem;color:var(--muted);
+}
+.wr-list{
+  display:flex;flex-direction:column;gap:var(--s2);margin-top:var(--s2);
+}
+.wr-week-card{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:var(--radius);
+  overflow:hidden;
+  transition:border-color var(--dur-fast) var(--ease-fluid), background-color var(--dur-fast) var(--ease-fluid);
+}
+.wr-week-card:hover{border-color:var(--border2);}
+.wr-week-card[open]{border-color:var(--border2);}
+.wr-week-summary{
+  list-style:none;cursor:pointer;user-select:none;
+  display:flex;align-items:center;justify-content:space-between;gap:var(--s3);
+  padding:var(--s3) var(--s4);
+  transition:background-color var(--dur-fast) var(--ease-fluid);
+}
+.wr-week-summary::-webkit-details-marker{display:none;}
+.wr-week-summary:hover{background:var(--surface2);}
+.wr-week-sum-left{display:flex;flex-direction:column;gap:2px;min-width:0;}
+.wr-week-sum-title{font-size:0.88rem;font-weight:500;color:var(--text);}
+.wr-week-sum-range{font-family:var(--font-mono);font-size:0.72rem;color:var(--muted);}
+.wr-week-sum-right{
+  display:flex;align-items:center;gap:8px;flex-shrink:0;
+  font-family:var(--font-mono);font-size:0.76rem;color:var(--text-soft);
+  font-variant-numeric:tabular-nums;
+}
+.wr-week-sum-dot{color:var(--muted);}
+.wr-week-card[open] .sem-selector-chev{transform:rotate(180deg);}
+.wr-week-body{
+  border-top:1px solid var(--border);
+  padding:var(--s2) var(--s4) var(--s4);
+  background:var(--well);
+}
+.wr-week-card[open] .wr-week-body{
+  animation:sd-reveal-down 200ms var(--ease-fluid) both;
+}
+.wr-week-card .wr-kpi-grid{margin-top:var(--s2);}
+.lb-manage-disclosure[open] .lb-manage-body,
+.sem-selector-card[open] .sem-selector-body{
+  animation:sd-reveal-down 200ms var(--ease-fluid) both;
+}
+
+@media(max-width:768px){
+  .wr-week-summary{padding:var(--s3);}
+  .wr-week-body{padding:var(--s2) var(--s3) var(--s3);}
+  .wr-week-sum-right{gap:4px;font-size:0.72rem;}
+}
+
+/* Reduced motion strict safety */
+@media(prefers-reduced-motion:reduce){
+  .panel.active,.ov-tab-pane.active,.topnav-popover.open,.subj-corner-menu.open,
+  [id$="-modal"][style*="flex"],[id$="-modal"][style*="flex"] .modal-box,
+  .wr-week-card[open] .wr-week-body,.lb-manage-disclosure[open] .lb-manage-body,
+  .sem-selector-card[open] .sem-selector-body,.task-cb.done,.target-cb.done,
+  .event-cb.done,.pick-cb.picked{
+    animation:none!important;
+  }
+  .subj-collapse-wrap,.subj-chevron{transition:none!important;}
+}

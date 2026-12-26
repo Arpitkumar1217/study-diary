@@ -13,6 +13,7 @@
 
 const ALL_SEM_NUMS = [1, 2, 3, 4, 5, 6, 7, 8];
 const SESSION_MIN_SECS = 1800;
+export const SESSION_MAX_SECS = 8 * 3600; // 8-hour automatic hard cap
 
 export function todayISO(now = new Date()) {
   const y = now.getFullYear();
@@ -366,13 +367,16 @@ export function validateSemesterStart(payload) {
   };
 }
 
-export function validateSessionDuration(durationSecs, minSecs = SESSION_MIN_SECS) {
-  const secs = Math.max(0, Number(durationSecs) || 0);
-  const ready = secs >= minSecs;
+export function validateSessionDuration(durationSecs, minSecs = SESSION_MIN_SECS, maxSecs = SESSION_MAX_SECS) {
+  const raw = Math.max(0, Number(durationSecs) || 0);
+  const capped = Math.min(raw, maxSecs);
+  const ready = capped >= minSecs;
   return {
     ok: ready,
-    durationSecs: secs,
-    remainingSecs: ready ? 0 : Math.max(0, minSecs - secs),
+    durationSecs: capped,
+    cappedAtMax: raw >= maxSecs,
+    maxSecs,
+    remainingSecs: ready ? 0 : Math.max(0, minSecs - capped),
   };
 }
 
