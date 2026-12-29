@@ -4855,63 +4855,116 @@ function renderRecordCycleBar(){
   </div>`;
 }
 
-function buildReportingWeeks(d){
-  const tod = today();
-  const todDt = new Date(tod + 'T00:00:00');
-  const activeSem = (d.semesters||[]).find(s => s && s.status === 'active' && s.actualStartDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualStartDate));
-
-  let rangeStartStr = null;
-  if(activeSem){
-    rangeStartStr = activeSem.actualStartDate;
-  } else {
-    const dates = [];
-    (d.sessions||[]).forEach(s => { if(s && s.date) dates.push(s.date); });
-    (d.goals||[]).forEach(g => { if(g && g.done && (g.doneDate||g.date)) dates.push(g.doneDate||g.date); });
-    Object.values(d.tasks||{}).forEach(list => (list||[]).forEach(t => { if(t && t.done && (t.doneDate||t.date)) dates.push(t.doneDate||t.date); }));
-    dates.sort();
-    if(dates.length) rangeStartStr = dates[0];
-    else {
-      // Default to current Mon-Sun week
-      const dow = (todDt.getDay() + 6) % 7;
-      const mon = new Date(todDt); mon.setDate(todDt.getDate() - dow);
-      rangeStartStr = dateStr(mon);
+function fmtWeekRange(startStr, endStr){
+  if(!startStr || !endStr) return '';
+  const MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const [y1,m1,d1] = startStr.split('-').map(Number);
+  const [y2,m2,d2] = endStr.split('-').map(Number);
+  if(y1 !== y2) return `${MN[m1-1]} ${d1}, ${y1} – ${MN[m2-1]} ${d2}, ${y2}`;
+  if(m1 !== m2) return `${MN[m1-1]} ${d1} – ${MN[m2-1]} ${d2}, ${y2}`;
+  return `${MN[m1-1]} ${d1} – ${d2}, ${y2}`;
+}
+function fmtShortDayDate(ds){
+  if(!ds) return '';
+  const DN=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const dt = new Date(ds + 'T00:00:00');
+  return `${DN[dt.getDay()]}, ${MN[dt.getMonth()]} ${dt.getDate()}`;
+}
+function fmtDateWithYear(ds){
+  if(!ds) return '';
+  const MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const [y,m,d] = ds.split('-').map(Number);
+  return `${MN[m-1]} ${d}, ${y}`;
+}
+function _mondayOf(dt){
+  const out = new Date(dt);
+  out.setHours(0,0,0,0);
+  const dowFromMon = (out.getDay() + 6) % 7; // Mon=0 .. Sun=6
+  out.setDate(out.getDate() - dowFromMon);
+  return out;
+}
+function _findWeekSemester(d, startStr, endStr){
+  const sems = (d.semesters||[]).filter(s => s && s.actualStartDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualStartDate));
+  // Prefer active semester if multiple overlap the same week
+  const ordered = [...sems].sort((a,b) => (a.status==='active'?0:1) - (b.status==='active'?0:1));
+  for(const s of ordered){
+    const semEnd = (s.actualCompletionDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualCompletionDate))
+      ? s.actualCompletionDate
+      : ((s.plannedEndDate && /^\d{4}-\d{2}-\d{2}$/.test(s.plannedEndDate)) ? s.plannedEndDate : '9999-12-31');
+    if(startStr <= semEnd && endStr >= s.actualStartDate){
+      return { id: s.id, label: s.label || ('Semester ' + s.number), status: s.status };
     }
+  }
+  return null;
+}
+
+function buildReportingWeeks(d, todOverride){
+  const tod = todOverride || today();
+  const todDt = new Date(tod + 'T00:00:00');
+  const currentMonDt = _mondayOf(todDt);
+
+  // Collect real past/current dates only (never create future weeks).
+  // Once a semester has started (actualStartDate <= today), it seamlessly joins
+  // the continuous Mon–Sun week timeline with no special treatment.
+  const candidates = [];
+  (d.semesters||[]).forEach(s => {
+    if(s && s.actualStartDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualStartDate) && s.actualStartDate <= tod){
+      candidates.push(s.actualStartDate);
+    }
+  });
+  (d.sessions||[]).forEach(s => { if(s && s.date && s.date <= tod) candidates.push(s.date); });
+  (d.goals||[]).forEach(g => {
+    if(g && g.done){
+      const dd = g.doneDate || g.date;
+      if(dd && dd <= tod) candidates.push(dd);
+    }
+  });
+  Object.values(d.tasks||{}).forEach(list => (list||[]).forEach(t => {
+    if(t && t.done){
+      const dd = t.doneDate || t.date;
+      if(dd && dd <= tod) candidates.push(dd);
+    }
+  }));
+  (d.events||[]).forEach(e => { if(e && e.done && e.date && e.date <= tod) candidates.push(e.date); });
+
+  let rangeStartDt = new Date(currentMonDt);
+  if(candidates.length){
+    candidates.sort();
+    const earliestDt = _mondayOf(new Date(candidates[0] + 'T00:00:00'));
+    if(earliestDt < rangeStartDt) rangeStartDt = earliestDt;
   }
 
   const weeks = [];
-  let cursor = new Date(rangeStartStr + 'T00:00:00');
-  // Cap if semester starts in the future: still show at least that first week or current week
-  const endLimit = cursor > todDt ? new Date(cursor) : todDt;
-
-  let weekNum = 1;
-  while(cursor <= endLimit && weekNum <= 104){
+  let cursor = new Date(rangeStartDt);
+  let guard = 0;
+  while(cursor <= currentMonDt && guard < 104){
     const startDt = new Date(cursor);
-    // Find the Sunday ending this week (Sun=0 -> 0 days to add; Mon=1 -> +6; ... Sat=6 -> +1)
-    const dowFromMon = (startDt.getDay() + 6) % 7; // Mon=0 .. Sun=6
-    const daysToSunday = 6 - dowFromMon;
     const endDt = new Date(startDt);
-    endDt.setDate(startDt.getDate() + daysToSunday);
+    endDt.setDate(startDt.getDate() + 6); // Always Monday–Sunday
 
     const startStr = dateStr(startDt);
     const endStr = dateStr(endDt);
     const isCurrent = tod >= startStr && tod <= endStr;
+    const isLocked = tod < endStr; // Opens on Sunday (end of that week)
+    const sem = _findWeekSemester(d, startStr, endStr);
     weeks.push({
-      weekNum,
       start: startDt,
       end: endDt,
       startStr,
       endStr,
+      label: fmtWeekRange(startStr, endStr),
       isCurrent,
-      isPartial: startDt.getDay() !== 1, // midweek start (e.g. semester began Wed)
+      isLocked,
+      semesterLabel: sem ? sem.label : null,
     });
 
-    // Next week always starts on Monday
-    cursor = new Date(endDt);
-    cursor.setDate(endDt.getDate() + 1);
-    weekNum++;
+    cursor = new Date(startDt);
+    cursor.setDate(startDt.getDate() + 7);
+    guard++;
   }
 
-  // Show newest week first
+  // Newest week first
   return weeks.reverse();
 }
 
@@ -4923,7 +4976,7 @@ function buildSingleWeekBody(d, wk, prevWk){
   const prevSecs = prevSessions.reduce((sum,s)=>sum+(s.durationSecs||0),0);
   const deltaSecs = totalSecs - prevSecs;
   const deltaStr = !prevWk
-    ? 'First week'
+    ? 'No prior week'
     : (prevSecs === 0 && totalSecs === 0
       ? 'Same as prior week'
       : (deltaSecs >= 0 ? '+' : '−') + fmtDuration(Math.abs(deltaSecs)) + ' vs prior week');
@@ -4951,7 +5004,7 @@ function buildSingleWeekBody(d, wk, prevWk){
   const pace = totalHrs >= 0.25 ? ((tasksDoneWk + goalsDoneList.length) / totalHrs).toFixed(1) + '/hr' : '—';
   const avgLen = sessions.length ? fmtDuration(Math.round(totalSecs / sessions.length)) : '—';
 
-  // Always show day bars covering this week's actual dates (midweek start..Sun for week 1, Mon..Sun after)
+  // Always show day bars covering full Monday–Sunday week
   const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
   const days = [];
   let maxDaySecs = 1800;
@@ -5047,23 +5100,58 @@ function renderWeeklyReport(){
   const el = document.getElementById('weekly-report-body');
   if(!el) return;
   const d = load();
-  const weeks = buildReportingWeeks(d); // newest first
-  const cntEl = document.getElementById('wr-total-weeks');
-  if(cntEl) cntEl.textContent = `${weeks.length} week${weeks.length===1?'':'s'}`;
+  const tod = today();
+  const weeks = buildReportingWeeks(d, tod); // newest first, real Mon–Sun weeks up to today
+  const activeSem = (d.semesters||[]).find(s => s && s.status === 'active' && s.actualStartDate && /^\d{4}-\d{2}-\d{2}$/.test(s.actualStartDate));
+  const semName = activeSem ? (activeSem.label || ('Semester ' + activeSem.number)) : null;
 
+  const cntEl = document.getElementById('wr-total-weeks');
+  if(cntEl){
+    if(activeSem && activeSem.actualStartDate > tod){
+      cntEl.textContent = `${semName} starts ${fmtDateWithYear(activeSem.actualStartDate)}`;
+    } else if(activeSem){
+      cntEl.textContent = `${semName} · ${weeks.length} week${weeks.length===1?'':'s'}`;
+    } else {
+      cntEl.textContent = `${weeks.length} week${weeks.length===1?'':'s'}`;
+    }
+  }
+
+  let firstUnlockedOpened = false;
   el.innerHTML = `<div class="wr-list">${weeks.map((wk, idx) => {
     const prevWk = (idx + 1 < weeks.length) ? weeks[idx + 1] : null;
     const built = buildSingleWeekBody(d, wk, prevWk);
-    const title = wk.isCurrent
-      ? `Week ${wk.weekNum} · This week`
-      : `Week ${wk.weekNum}`;
-    const rangeTxt = `${fmtDate(wk.startStr)} – ${fmtDate(wk.endStr)}`;
-    const openAttr = idx === 0 ? ' open' : '';
+    const metaParts = [];
+    if(wk.isLocked){
+      metaParts.push(`Updating daily · Opens ${fmtShortDayDate(wk.endStr)}`);
+    } else if(wk.isCurrent){
+      metaParts.push('This week');
+    }
+    if(wk.semesterLabel) metaParts.push(wk.semesterLabel);
+    const metaTxt = metaParts.join(' · ');
+
+    if(wk.isLocked){
+      const lockIcon = `<svg class="wr-lock-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+      return `<div class="wr-week-card wr-week-locked" aria-label="${wk.label} report locked until ${fmtDateWithYear(wk.endStr)}">
+        <div class="wr-week-summary">
+          <div class="wr-week-sum-left">
+            <span class="wr-week-sum-title">${wk.label}</span>
+            <span class="wr-week-sum-range">${metaTxt}</span>
+          </div>
+          <div class="wr-week-sum-right">
+            ${built.sessionCount > 0 ? `<span class="wr-week-sum-stat">${built.totalSecs ? fmtDuration(built.totalSecs) : '0m'}</span><span class="wr-week-sum-dot" aria-hidden="true">·</span><span class="wr-week-sum-stat">${built.sessionCount} sess</span>` : `<span class="wr-week-sum-stat">In progress</span>`}
+            ${lockIcon}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    const openAttr = !firstUnlockedOpened ? ' open' : '';
+    firstUnlockedOpened = true;
     return `<details class="wr-week-card"${openAttr}>
       <summary class="wr-week-summary">
         <div class="wr-week-sum-left">
-          <span class="wr-week-sum-title">${title}</span>
-          <span class="wr-week-sum-range">${rangeTxt}</span>
+          <span class="wr-week-sum-title">${wk.label}</span>
+          ${metaTxt ? `<span class="wr-week-sum-range">${metaTxt}</span>` : ''}
         </div>
         <div class="wr-week-sum-right">
           <span class="wr-week-sum-stat">${built.totalSecs ? fmtDuration(built.totalSecs) : '0m'}</span>
@@ -6473,7 +6561,7 @@ if(document.readyState==='loading'){
 <!-- ── INLINE SERVICE WORKER ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v15';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
+  const swCode = `const CACHE='study-diary-v16';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
   const blob = new Blob([swCode], {type:'application/javascript'});
   const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){

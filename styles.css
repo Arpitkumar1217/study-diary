@@ -4726,6 +4726,12 @@ body{overflow-x:clip;}
 }
 .wr-week-summary::-webkit-details-marker{display:none;}
 .wr-week-summary:hover{background:var(--surface2);}
+.wr-week-locked .wr-week-summary{cursor:default;}
+.wr-week-locked .wr-week-summary:hover{background:transparent;}
+.wr-lock-ico{
+  width:14px;height:14px;fill:none;stroke:var(--muted);stroke-width:1.75;
+  stroke-linecap:round;stroke-linejoin:round;flex-shrink:0;margin-left:2px;
+}
 .wr-week-sum-left{display:flex;flex-direction:column;gap:2px;min-width:0;}
 .wr-week-sum-title{font-size:0.88rem;font-weight:500;color:var(--text);}
 .wr-week-sum-range{font-family:var(--font-mono);font-size:0.72rem;color:var(--muted);}
