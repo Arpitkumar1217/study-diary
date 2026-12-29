@@ -693,95 +693,56 @@ async function fireTodayEventsNotif(){
   });
   const overdue = (d.goals||[]).filter(t => !t.done && t.date && t.date < tod);
 
-  // Individual event countdown alerts
-  upcoming.forEach(e => {
-    const du = daysUntil(e.date);
-    let title, body;
-    if(du === 0){
-      title = `◉ Today — ${e.text}`;
-      body  = `This event is scheduled for TODAY (${shortDate(e.date)}).\nMake sure you're prepared. You've got this.`;
-    } else if(du === 1){
-      title = `◈ Tomorrow — ${e.text}`;
-      body  = `Only 24 hours left before this event on ${shortDate(e.date)}.\nFinalise your preparation now while you still have time.`;
-    } else if(du === 3){
-      title = `△ 3 Days Left — ${e.text}`;
-      body  = `This event is 3 days away on ${shortDate(e.date)}.\nA focused session today can make a real difference. Don't wait.`;
-    } else if(du === 7){
-      title = `◇ One Week Away — ${e.text}`;
-      body  = `You have exactly one week until this event on ${shortDate(e.date)}.\nThis is the ideal time to start a structured revision plan.`;
-    } else {
-      return; // skip other countdown values for individual alerts
-    }
-    swNotify(title, { body, tag: 'ev-du'+du+'-'+e.id, requireInteraction: du <= 1 });
-  });
+  if(upcoming.length){
+    upcoming.forEach(e => {
+      const du = daysUntil(e.date);
+      if(du !== 0 && du !== 1 && du !== 3 && du !== 7) return;
+      const when = du===0 ? 'Today' : du===1 ? 'Tomorrow' : `In ${du} days`;
+      swNotify(`Upcoming: ${e.text}`, { body: `${when} · ${shortDate(e.date)}`, tag: 'ev-du'+du+'-'+e.id, requireInteraction: false });
+    });
+  }
 
   if(!upcoming.length && !overdue.length) return;
 
-  let lines = [];
-  if(upcoming.length){
-    lines.push(`▦ Upcoming Events (next 7 days) — ${upcoming.length} total`);
-    upcoming.forEach(e => {
-      const du = daysUntil(e.date);
-      const when = du===0?'TODAY': du===1?'Tomorrow': `In ${du} days (${shortDate(e.date)})`;
-      lines.push(`  › ${e.text}  —  ${when}`);
-    });
-  }
+  const lines = [];
   if(overdue.length){
+    lines.push(`Left to do (${overdue.length} overdue):`);
+    overdue.slice(0,4).forEach(t => lines.push(`- ${t.text}`));
+  }
+  if(upcoming.length){
     if(lines.length) lines.push('');
-    lines.push(`△ Overdue Goals — ${overdue.length} still unresolved`);
-    overdue.forEach(t => {
-      const age = daysBetween(t.date, tod);
-      lines.push(`  › ${t.text}  (overdue by ${age} day${age!==1?'s':''})`);
+    lines.push(`Upcoming (${upcoming.length}):`);
+    upcoming.slice(0,4).forEach(e => {
+      const du = daysUntil(e.date);
+      const when = du===0?'Today': du===1?'Tomorrow': `In ${du}d (${shortDate(e.date)})`;
+      lines.push(`- ${e.text} · ${when}`);
     });
   }
 
-  swNotify(`≡ Study Diary — ${tod} Daily Overview`, {
+  swNotify('Study Diary', {
     body: lines.join('\n'),
     tag: 'today-overview',
-    requireInteraction: overdue.length > 0
+    requireInteraction: false
   });
 }
 
-// ── TODAY: TARGET PROGRESS (2am block) ───────────────────────────
+// ── TODAY: OPEN WORK RECAP (minimal) ─────────────────────────────
 
 async function fireTodayTargetsNotif(){
-  const { total, done, undone, pct } = getTargetStatsForDay(today());
-
-  if(total === 0){
-    swNotify("△ Study Diary — No Tasks Set Today", {
-      body: `You have not added a single new study task for today.\n\nThis is a pattern you need to break. Your fixed routine exists, but real growth comes from intentional, specific targets you set each day. Open the app, pick one subject, and commit to at least one goal — no matter how small.\n\nYou will regret another empty day.`,
-      tag: '2am-today',
-      requireInteraction: true
-    });
-    return;
-  }
-
-  if(pct < 0.6){
-    const missed = total - done;
-    swNotify(`· Study Diary — Only ${Math.round(pct*100)}% Done Today`, {
-      body: `Today's tasks: ${done} completed out of ${total} (${missed} left behind).\n\nYou set these goals knowing what you needed to do — and then walked away from ${missed} of them. That's a decision you'll carry into tomorrow.\n\nIf something blocked you, note it and adjust. If nothing did, then only you can answer why. Make tomorrow different.`,
-      tag: '2am-today',
-      requireInteraction: true
-    });
-    return;
-  }
-
+  const { total, done, undone } = getTargetStatsForDay(today());
+  if(total === 0) return;
   if(undone.length === 0){
-    swNotify(`✓ Study Diary — All ${total} Tasks Done`, {
-      body: `${done}/${total} tasks completed today — 100%.\n\nThat's exactly what you set out to do. A full day of follow-through is something worth acknowledging. Rest well — you've earned it. Keep this momentum going tomorrow.`,
+    swNotify('All tasks done', {
+      body: `${done}/${total} completed today.`,
       tag: '2am-today',
       requireInteraction: false
     });
     return;
   }
-
-  const pctStr = Math.round(pct*100);
-  let body = `Progress: ${done}/${total} tasks done today (${pctStr}%) — good effort, but not finished yet.\n\nStill pending:\n`;
-  undone.forEach(t => { body += `  › [${t.subj}] ${t.text}\n`; });
-  body += `\nThese carry forward to tomorrow. Try to close them out before adding new ones.`;
-
-  swNotify(`◆ Study Diary — ${pctStr}% Done, ${undone.length} Pending`, {
-    body,
+  const lines = undone.slice(0,5).map(t => `- ${t.text} (${t.subj})`);
+  if(undone.length > 5) lines.push(`+${undone.length - 5} more`);
+  swNotify(`${undone.length} task${undone.length===1?'':'s'} left`, {
+    body: lines.join('\n'),
     tag: '2am-today',
     requireInteraction: false
   });
@@ -1650,7 +1611,7 @@ function renderLogbook(){
 window.renderLogbook = renderLogbook;
 
 function lbBackBtn(){
-  return `<button onclick="logbookView='home';renderLogbook()" style="background:none;border:none;color:var(--muted);font-size:0.78rem;cursor:pointer;padding:0 0 1rem;display:flex;align-items:center;gap:5px">← Back to Logbook</button>`;
+  return `<button type="button" class="lb-back-btn" onclick="logbookView='home';renderLogbook()"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span>Logbook</span></button>`;
 }
 
 function renderAcademicsLogbook(d,el){
@@ -1660,22 +1621,24 @@ function renderAcademicsLogbook(d,el){
   const defaultNum = activeSem ? activeSem.number : (availNums[0] || 1);
   const defaultEnd = activeSem?.plannedEndDate || '';
   const defaultStart = activeSem?.actualStartDate || today();
-  const durVal = activeSem?.durationValue || '';
-  const durUnit = activeSem?.durationUnit || 'months';
 
   let html = lbBackBtn() +
-    `<div style="font-family:var(--font-display);font-size:1.9rem;font-weight:400;letter-spacing:-0.02em;color:var(--text);margin-bottom:4px">Academics</div>
-     <div style="font-size:0.84rem;color:var(--muted);margin-bottom:var(--s5)">Mark the start and end dates for any semester (1–8). You can work in Academics freely before, during, or after these dates.</div>`;
+    `<header class="lb-page-head">
+      <h1 class="lb-page-title">Academics</h1>
+      <p class="lb-page-sub">Mark start and end dates for any semester (1–8). Study freely before, during, or after these dates.</p>
+    </header>`;
 
-  // Single clean expandable semester selector & configurator
-  const durLabel = '';
+  // Single clean expandable semester selector & configurator (no duplicate semester header below)
   html += `<details class="sem-selector-card" ${activeSem ? '' : 'open'}>
     <summary class="sem-selector-summary">
       <div class="sem-selector-meta">
-        <span class="sem-selector-title">${activeSem ? esc(activeSem.label) + ' (active)' : 'Select semester to configure'}</span>
-        <span class="sem-selector-sub">${activeSem ? (fmtDate(activeSem.actualStartDate) + (activeSem.plannedEndDate ? ' to ' + fmtDate(activeSem.plannedEndDate) : ', open-ended')) : 'Mark start and end dates for any semester (1–8)'}</span>
+        <span class="sem-selector-title">${activeSem ? esc(activeSem.label) : 'Configure semester'}</span>
+        <span class="sem-selector-sub">${activeSem ? (`Active · ${fmtDate(activeSem.actualStartDate)}` + (activeSem.plannedEndDate ? ` – ${fmtDate(activeSem.plannedEndDate)}` : ' · open-ended')) : 'Set dates for any semester (1–8)'}</span>
       </div>
-      <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      <div class="sem-summary-right">
+        ${activeSem ? '<span class="lb-status-dot is-active" aria-hidden="true"></span>' : ''}
+        <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
     </summary>
     <div class="sem-selector-body">
       <div class="sem-config-grid">
@@ -1699,17 +1662,17 @@ function renderAcademicsLogbook(d,el){
         </div>
       </div>
       <div class="sem-config-actions">
-        ${activeSem ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="completeSemester('${activeSem.id}')">Complete ${esc(activeSem.label)}</button>` : ''}
-        <button type="button" class="btn btn-primary btn-sm" onclick="saveAcadSemConfig()">${activeSem ? 'Save dates' : 'Save dates'}</button>
+        ${activeSem ? `<button type="button" class="btn btn-ghost btn-sm lb-action-danger" onclick="completeSemester('${activeSem.id}')">Complete ${esc(activeSem.label)}</button>` : '<span></span>'}
+        <button type="button" class="btn btn-primary btn-sm" onclick="saveAcadSemConfig()">Save dates</button>
       </div>
     </div>
   </details>`;
 
-  // Discreet subject management disclosure (add / archive / delete academic subjects)
+  // Quiet subject management disclosure (add / archive / delete academic subjects)
   const activeAcadSubjs = (d.subjects||[]).filter(s=>s.type!=='skill');
   html += `<details class="lb-manage-disclosure">
     <summary>
-      <span>Manage subjects (${activeAcadSubjs.length})</span>
+      <span>Manage subjects <span class="lb-count-muted">${activeAcadSubjs.length}</span></span>
       <svg class="sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
     </summary>
     <div class="lb-manage-body">
@@ -1738,16 +1701,20 @@ function renderAcademicsLogbook(d,el){
     </div>
   </details>`;
 
-  // Only show active & completed semester accordions below (no 7 unstarted rows cluttering the screen)
-  ALL_SEM_NUMS.forEach(num => {
-    const uiState = getSemesterUIState(num, semesters);
-    const sem = semesters.find(s=>s.number===num);
+  // Academic ledger: active & completed semesters (clean flat ledger rows, minimal nesting)
+  const listedSems = ALL_SEM_NUMS
+    .filter(num => {
+      const uiState = getSemesterUIState(num, semesters);
+      return uiState !== 'locked' && uiState !== 'available';
+    })
+    .map(num => semesters.find(s=>s.number===num))
+    .filter(Boolean);
 
-    if(uiState === 'locked' || uiState === 'available') return;
+  if(listedSems.length){
+    html += `<div class="lb-ledger-section-head"><span>Term archive</span><span class="lb-count-muted">${listedSems.length} term${listedSems.length===1?'':'s'}</span></div>`;
+  }
 
-
-
-    // ACTIVE or COMPLETED — show full accordion
+  listedSems.forEach(sem => {
     const isActive = sem.status === 'active';
     const isCompleted = sem.status === 'completed';
 
@@ -1755,97 +1722,59 @@ function renderAcademicsLogbook(d,el){
     const completedSubjs = (d.completedSubjects||[]).filter(s=>s.semesterId===sem.id);
     const allSubjs = [...semSubjs.map(s=>({...s,_done:false})),...completedSubjs.map(s=>({...s,_done:true}))];
 
-    // Status chip
-    let statusClass, statusLabel;
-    if(isActive){
-      statusClass='active'; statusLabel='Active';
-    } else {
-      statusClass='ended';
-      statusLabel='Completed'+( sem.actualCompletionDate ? ' '+fmtDate(sem.actualCompletionDate) : '');
-    }
-
-    // Dates info
-    const startInfo = sem.actualStartDate ? 'Started '+fmtDate(sem.actualStartDate) : '';
+    const statusLabel = isActive ? 'Active' : ('Completed' + (sem.actualCompletionDate ? ' ' + fmtDate(sem.actualCompletionDate) : ''));
+    const startInfo = sem.actualStartDate ? 'Started ' + fmtDate(sem.actualStartDate) : '';
     const endInfo = isCompleted
-      ? (sem.actualCompletionDate ? 'Completed '+fmtDate(sem.actualCompletionDate)+( sem.completionType==='auto'?' (auto)':' (manual)') : '')
-      : (sem.plannedEndDate ? 'Planned end '+fmtDate(sem.plannedEndDate) : 'No end date');
-
+      ? (sem.actualCompletionDate ? 'Ended ' + fmtDate(sem.actualCompletionDate) : '')
+      : (sem.plannedEndDate ? 'Planned end ' + fmtDate(sem.plannedEndDate) : 'Open-ended');
     const datesMeta = [startInfo, endInfo].filter(Boolean).join(' · ');
 
-    // Subject rows
     const subjRows = allSubjs.map(s=>{
       const subjId='lb-subj-'+sem.id+'-'+s.id;
-      if(s._done){
-        const evSnap=s.eventsSnapshot||[];
-        const doneE=evSnap.filter(e=>e.done).length;
-        const evHtml=evSnap.length
-          ? evSnap.map(e=>`<div class="lb-evt-row ${e.done?'done':''}"><span class="lb-evt-cb">${e.done?'✓':'○'}</span><span class="lb-evt-text">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`).join('')
-          : `<div style="font-size:0.75rem;color:var(--muted);padding:6px 0;font-style:italic">No events recorded.</div>`;
-        return `<div class="lb-subj-block completed" id="${subjId}">
-          <div class="lb-subj-header" onclick="toggleLbSubj('${subjId}')">
-            <div style="display:flex;align-items:center;gap:8px">
-              <div style="width:8px;height:8px;border-radius:50%;background:${s.color||'var(--green)'}"></div>
-              <span class="lb-subj-name" style="text-decoration:line-through;opacity:0.7">${esc(s.name)}</span>
-              <span class="lb-sem-status completed">Completed ${fmtDate(s.completedDate)}</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span style="font-size:0.68rem;color:var(--muted)">${doneE}/${evSnap.length} events</span>
-              <span class="lb-subj-chevron">▼</span>
-            </div>
+      const allEvts = s._done ? (s.eventsSnapshot||[]) : (d.events||[]).filter(e=>e.subjectId===s.id);
+      const doneEvts = allEvts.filter(e=>e.done);
+      const pendingEvts = allEvts.filter(e=>!e.done);
+      const evHtml = allEvts.length
+        ? [...doneEvts.map(e=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`),
+           ...pendingEvts.map(e=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`)].join('')
+        : `<div class="lb-empty-line">No events recorded</div>`;
+      return `<div class="lb-subj-row${s._done?' is-completed':''}" id="${subjId}">
+        <button type="button" class="lb-subj-header" onclick="toggleLbSubj('${subjId}')">
+          <div class="lb-subj-header-left">
+            <span class="subj-dot" style="background:${s.color||'var(--green)'}"></span>
+            <span class="lb-subj-name">${esc(s.name)}</span>
+            <span class="lb-row-status">${s._done ? 'Completed ' + fmtDate(s.completedDate) : 'In progress'}</span>
           </div>
-          <div class="lb-subj-body" id="${subjId}-body" style="display:none">
-            <div style="font-size:0.62rem;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:var(--amber);margin-bottom:6px">◉ Events</div>
-            ${evHtml}
+          <div class="lb-subj-header-right">
+            <span class="lb-row-meta">${doneEvts.length}/${allEvts.length} events</span>
+            <svg class="lb-subj-chevron sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </div>
-        </div>`;
-      } else {
-        const allEvts=(d.events||[]).filter(e=>e.subjectId===s.id);
-        const doneEvts=allEvts.filter(e=>e.done);
-        const pendingEvts=allEvts.filter(e=>!e.done);
-        const evHtml=allEvts.length
-          ? [...doneEvts.map(e=>`<div class="lb-evt-row done"><span class="lb-evt-cb">✓</span><span class="lb-evt-text done">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`),
-             ...pendingEvts.map(e=>`<div class="lb-evt-row"><span class="lb-evt-cb">○</span><span class="lb-evt-text">${esc(e.text)}${e.date?` <span class="lb-evt-date">· ${fmtDate(e.date)}</span>`:''}</span></div>`)].join('')
-          : `<div style="font-size:0.75rem;color:var(--muted);padding:6px 0;font-style:italic">No events yet.</div>`;
-        return `<div class="lb-subj-block" id="${subjId}">
-          <div class="lb-subj-header" onclick="toggleLbSubj('${subjId}')">
-            <div style="display:flex;align-items:center;gap:8px">
-              <div style="width:8px;height:8px;border-radius:50%;background:${s.color}"></div>
-              <span class="lb-subj-name">${esc(s.name)}</span>
-              <span class="lb-sem-status active">In Progress</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span style="font-size:0.68rem;color:var(--muted)">${doneEvts.length}/${allEvts.length} events done</span>
-              <span class="lb-subj-chevron">▼</span>
-            </div>
-          </div>
-          <div class="lb-subj-body" id="${subjId}-body" style="display:none">
-            <div style="font-size:0.62rem;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:var(--amber);margin-bottom:6px">◉ Events</div>
-            ${evHtml}
-          </div>
-        </div>`;
-      }
+        </button>
+        <div class="lb-subj-body" id="${subjId}-body" style="display:none">
+          <div class="lb-sub-label">Events</div>
+          ${evHtml}
+        </div>
+      </div>`;
     }).join('');
 
-    // Action buttons in header
     const headerActions = isActive
-      ? `<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();editSemesterEndDate('${sem.id}')" title="Set planned end date">▦</button>
-         <button class="btn btn-ghost btn-sm" style="color:var(--red)" onclick="event.stopPropagation();completeSemester('${sem.id}')">✓ Complete</button>`
-      : ``;
+      ? `<button type="button" class="lb-icon-btn" onclick="event.stopPropagation();editSemesterEndDate('${sem.id}')" title="Edit end date" aria-label="Edit end date"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg></button>
+         <button type="button" class="lb-complete-btn" onclick="event.stopPropagation();completeSemester('${sem.id}')">Complete</button>`
+      : '';
 
     html += `<div class="lb-sem-block" id="lb-sem-${sem.id}">
       <div class="lb-sem-header" onclick="toggleLbSem('${sem.id}')">
-        <div>
-          <span class="lb-sem-num">${sem.label}</span>
-          <span class="lb-sem-status ${statusClass}">${statusLabel}</span>
+        <div class="lb-sem-head-left">
+          <span class="lb-sem-num">${esc(sem.label)}</span>
+          <span class="lb-sem-meta-inline">${esc(statusLabel)}${datesMeta ? ` · ${esc(datesMeta)}` : ''}</span>
         </div>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div class="lb-sem-head-right">
           ${headerActions}
-          <span class="lb-sem-chevron">▼</span>
+          <svg class="lb-sem-chevron sem-selector-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </div>
       </div>
-      <div class="lb-sem-body" id="lb-sem-body-${sem.id}" style="display:none">
-        ${datesMeta ? `<div style="font-size:0.68rem;color:var(--muted);margin-bottom:10px">${datesMeta}</div>` : ''}
-        ${allSubjs.length ? subjRows : `<div style="font-size:0.78rem;color:var(--muted);font-style:italic;padding:8px 0">No subjects in this semester yet.</div>`}
+      <div class="lb-sem-body" id="lb-sem-body-${sem.id}" style="display:${isActive?'block':'none'}">
+        ${allSubjs.length ? `<div class="lb-subj-list">${subjRows}</div>` : `<div class="lb-empty-line">No subjects assigned to this term yet</div>`}
       </div>
     </div>`;
   });
@@ -1858,8 +1787,10 @@ function renderPersonalLogbook(d,el){
   const completedSkills=(d.completedSubjects||[]).filter(s=>s.type==='skill');
 
   let html=lbBackBtn()+
-    `<div style="font-family:var(--font-display);font-size:1.9rem;font-weight:400;letter-spacing:-0.02em;color:var(--text);margin-bottom:4px">Personal growth</div>
-     <div style="font-size:0.84rem;color:var(--muted);margin-bottom:var(--s5)">Manage skills, goals, tasks, and completed milestones.</div>`;
+    `<header class="lb-page-head">
+      <h1 class="lb-page-title">Personal growth</h1>
+      <p class="lb-page-sub">Long-term skills, ongoing practice, and completed milestones.</p>
+    </header>`;
 
   // Discreet skill management disclosure (add / archive / delete skills)
   html += `<details class="lb-manage-disclosure"${!skills.length&&!completedSkills.length?' open':''}>
@@ -1995,14 +1926,22 @@ function renderPersonalLogbook(d,el){
 
 
 window.toggleLbSem = function(semId){
+  const blk=document.getElementById('lb-sem-'+semId);
   const body=document.getElementById('lb-sem-body-'+semId);
-  const chevron=document.querySelector('#lb-sem-'+semId+' .lb-sem-chevron');
-  if(body){ const open=body.style.display==='block'; body.style.display=open?'none':'block'; if(chevron)chevron.textContent=open?'▼':'▲'; }
+  if(body){
+    const open=body.style.display==='block';
+    body.style.display=open?'none':'block';
+    if(blk) blk.classList.toggle('is-open', !open);
+  }
 };
 window.toggleLbSubj = function(subjId){
+  const blk=document.getElementById(subjId);
   const body=document.getElementById(subjId+'-body');
-  const chevron=document.querySelector('#'+subjId+' .lb-subj-chevron');
-  if(body){ const open=body.style.display==='block'; body.style.display=open?'none':'block'; if(chevron)chevron.textContent=open?'▼':'▲'; }
+  if(body){
+    const open=body.style.display==='block';
+    body.style.display=open?'none':'block';
+    if(blk) blk.classList.toggle('is-open', !open);
+  }
 };
 
 // ── COMPLETED EVENTS MODAL ────────────────────────────────────
@@ -2395,11 +2334,36 @@ function resetSessionUI(){
 }
 
 window.onSessionSubjChange = function(){
-  // Full goals/tasks list intentionally removed from Focus.
-  // Preselect tasks inside a subject on Overview (Select tasks -> Start session).
   _sessionTargets = new Set();
   const wrap = document.getElementById('session-items-wrap');
-  if(wrap) wrap.style.display = 'none';
+  const listEl = document.getElementById('session-items-list');
+  const countEl = document.getElementById('session-items-count');
+  const sel = document.getElementById('session-subj-select');
+  if(!wrap || !listEl || !sel) return;
+  const sid = sel.value;
+  if(!sid){ wrap.style.display='none'; listEl.innerHTML=''; return; }
+  const d = load();
+  const tod = today();
+  const openTasks = (d.tasks[sid]||[]).filter(t=>t&&!t.done&&t.date<=tod).map(t=>({key:'tg_'+t.id, kind:'task', text:t.text, meta:t.date<tod?'From '+fmtDate(t.date):''}));
+  const openGoals = (d.goals||[]).filter(g=>g&&g.subjectId===sid&&!g.done).map(g=>({key:'gl_'+g.id, kind:'goal', text:g.text, meta:g.date?'Due '+fmtDate(g.date):''}));
+  const all = [...openGoals, ...openTasks];
+  if(!all.length){
+    wrap.style.display = 'none';
+    listEl.innerHTML = '';
+    if(countEl) countEl.textContent = '';
+    return;
+  }
+  wrap.style.display = 'block';
+  if(countEl) countEl.textContent = '0 selected';
+  listEl.innerHTML = all.map(it=>`
+    <button type="button" class="sess-prepick-row" id="ssi-${it.key}" onclick="toggleSessItem('${it.key}')">
+      <span class="sess-prepick-cb" id="ssicb-${it.key}" aria-hidden="true"></span>
+      <span class="sess-prepick-body">
+        <span class="sess-prepick-text">${esc(it.text)}</span>
+        ${it.meta?`<span class="sess-prepick-meta">${esc(it.meta)}</span>`:''}
+      </span>
+      <span class="sess-item-badge ${it.kind}">${it.kind}</span>
+    </button>`).join('');
 };
 
 window.toggleSessItem = function(itemId){
@@ -2415,6 +2379,8 @@ window.toggleSessItem = function(itemId){
     row.classList.add('selected');
     if(cb) cb.textContent='✓';
   }
+  const countEl = document.getElementById('session-items-count');
+  if(countEl) countEl.textContent = `${_sessionTargets.size} selected`;
 };
 
 // One-tap start from any task/goal/fixed item OR multi-task selection OR subject menu
@@ -5368,9 +5334,7 @@ function renderDashboardHero(){
     </div>`).join('')}
   </div>` : '';
 
-  const noteHtml = urgentTasks.length > 0
-    ? `<div class="ov-note-strip"><span>${urgentTasks.length} goal${urgentTasks.length===1?'':'s'} marked urgent</span></div>`
-    : '';
+  const noteHtml = '';
 
   el.innerHTML = `<div class="ov-hero">
     <div class="ov-hero-head">
@@ -5668,6 +5632,142 @@ function _safeRender(label, fn){
   try { fn(); } catch(e) { console.error('[renderAll] ' + label + ' failed:', e); }
 }
 
+// ── MINIMALIST IN-APP NOTIFICATIONS (work left + upcoming only) ──
+function buildNotifSummary(d){
+  const tod = today();
+  const subjMap = {};
+  (d.subjects||[]).forEach(s => { if(s) subjMap[s.id] = s; });
+
+  const left = [];
+  // Open overdue/today tasks
+  Object.keys(d.tasks||{}).forEach(sid => {
+    const subj = subjMap[sid];
+    const sName = subj ? subj.name : 'Subject';
+    (d.tasks[sid]||[]).forEach(t => {
+      if(!t || t.done || !t.date || t.date > tod) return;
+      const isOd = t.date < tod;
+      left.push({
+        kind: 'task',
+        subjId: sid,
+        text: t.text,
+        meta: `${sName} · ${isOd ? 'Overdue ' + fmtDate(t.date) : 'Today'}`,
+        urgent: isOd,
+        sort: isOd ? 0 : 1,
+        date: t.date,
+      });
+    });
+  });
+  // Urgent or overdue goals
+  (d.goals||[]).forEach(g => {
+    if(!g || g.done) return;
+    const isOd = !!(g.date && g.date < tod);
+    const isToday = g.date === tod;
+    if(!isOd && !isToday && !g.urgent) return;
+    const subj = subjMap[g.subjectId];
+    const sName = subj ? subj.name : 'Subject';
+    left.push({
+      kind: 'goal',
+      subjId: g.subjectId,
+      text: g.text,
+      meta: `${sName} · ${isOd ? 'Overdue ' + fmtDate(g.date) : isToday ? 'Due today' : 'Urgent goal'}`,
+      urgent: isOd || g.urgent,
+      sort: isOd ? 0 : 1,
+      date: g.date || tod,
+    });
+  });
+  left.sort((a,b) => a.sort - b.sort || (a.date||'').localeCompare(b.date||''));
+
+  // Upcoming events & goals due in next 7 days
+  const upcoming = [];
+  (d.events||[]).forEach(e => {
+    if(!e || e.done || !e.date) return;
+    const du = daysUntil(e.date);
+    if(du === null || du < 0 || du > 7) return;
+    const when = du === 0 ? 'Today' : du === 1 ? 'Tomorrow' : `In ${du}d · ${fmtDate(e.date)}`;
+    upcoming.push({ kind:'event', subjId:e.subjectId, text:e.text, meta:when, du });
+  });
+  (d.goals||[]).forEach(g => {
+    if(!g || g.done || !g.date) return;
+    const du = daysUntil(g.date);
+    if(du === null || du <= 0 || du > 7 || g.urgent) return;
+    const subj = subjMap[g.subjectId];
+    const when = du === 1 ? 'Tomorrow' : `In ${du}d · ${fmtDate(g.date)}`;
+    upcoming.push({ kind:'goal', subjId:g.subjectId, text:g.text, meta:`${subj?subj.name+' · ':''}${when}`, du });
+  });
+  upcoming.sort((a,b) => a.du - b.du);
+
+  return { left, upcoming, hasOverdue: left.some(x => x.urgent) };
+}
+
+window.notifJump = function(kind, subjId){
+  closeTopPopovers();
+  switchTab('diary');
+  setNavActive('diary');
+  setMobNavActive('diary');
+  if(kind === 'event'){
+    switchOverviewTab('events');
+  } else {
+    switchOverviewTab('subjects');
+    if(subjId){
+      const card = document.getElementById('sc-' + subjId);
+      if(card){
+        card.classList.add('open');
+        setTimeout(() => card.scrollIntoView({ behavior:'smooth', block:'nearest' }), 60);
+      }
+    }
+  }
+};
+
+window.renderNotifications = function(){
+  const d = load();
+  const { left, upcoming, hasOverdue } = buildNotifSummary(d);
+  const total = left.length + upcoming.length;
+
+  ['notif-dot-desk','notif-dot-mob'].forEach(id => {
+    const dot = document.getElementById(id);
+    if(!dot) return;
+    dot.style.display = total > 0 ? 'block' : 'none';
+    dot.classList.toggle('is-overdue', hasOverdue);
+  });
+
+  const body = document.getElementById('notif-pop-body');
+  if(!body) return;
+
+  if(!total){
+    body.innerHTML = `<div class="notif-empty">All caught up.</div>`;
+    return;
+  }
+
+  let html = '';
+  if(left.length){
+    html += `<div class="notif-group">
+      <div class="notif-group-head"><span>Left to do</span><span class="notif-group-cnt">${left.length}</span></div>
+      ${left.slice(0,5).map(it => `<button type="button" class="notif-row" onclick="notifJump('${it.kind}','${esc(it.subjId||'')}')">
+        <span class="notif-row-dot${it.urgent?' is-urgent':''}" aria-hidden="true"></span>
+        <span class="notif-row-body">
+          <span class="notif-row-text">${esc(it.text)}</span>
+          <span class="notif-row-meta">${esc(it.meta)}</span>
+        </span>
+      </button>`).join('')}
+      ${left.length > 5 ? `<div class="notif-more">+${left.length - 5} more left</div>` : ''}
+    </div>`;
+  }
+  if(upcoming.length){
+    html += `<div class="notif-group">
+      <div class="notif-group-head"><span>Upcoming</span><span class="notif-group-cnt">${upcoming.length}</span></div>
+      ${upcoming.slice(0,5).map(it => `<button type="button" class="notif-row" onclick="notifJump('${it.kind}','${esc(it.subjId||'')}')">
+        <span class="notif-row-dot is-upcoming" aria-hidden="true"></span>
+        <span class="notif-row-body">
+          <span class="notif-row-text">${esc(it.text)}</span>
+          <span class="notif-row-meta">${esc(it.meta)}</span>
+        </span>
+      </button>`).join('')}
+      ${upcoming.length > 5 ? `<div class="notif-more">+${upcoming.length - 5} more upcoming</div>` : ''}
+    </div>`;
+  }
+  body.innerHTML = html;
+};
+
 function renderAll(){
   // Always preserve which subject cards are open before re-rendering
   const openIds=new Set([...document.querySelectorAll('.subj-card.open')].map(el=>el.id.replace('sc-','')));
@@ -5676,6 +5776,7 @@ function renderAll(){
   _safeRender('renderEventsPanel', renderEventsPanel);
   _safeRender('renderDiary', renderDiary);
   _safeRender('renderNavSubjects', renderNavSubjects);
+  _safeRender('renderNotifications', renderNotifications);
   _safeRender('renderDashboardHero', renderDashboardHero);
   _safeRender('renderSemesterSideCard', renderSemesterSideCard);
   _safeRender('renderTodayProgressCard', renderTodayProgressCard);
@@ -5992,6 +6093,11 @@ if(document.readyState==='loading'){
         <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span>Subjects</span>
       </button>
 
+      <button type="button" class="topnav-icon-btn" id="btn-notif-pop" onclick="toggleTopPopover('notif')" aria-label="Notifications" aria-expanded="false">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span class="notif-badge-dot" id="notif-dot-desk" style="display:none" aria-hidden="true"></span>
+      </button>
+
       <button type="button" class="topnav-avatar-btn" id="btn-account-pop" onclick="toggleTopPopover('account')" aria-label="Account menu" aria-expanded="false">
         <span id="nav-avatar" class="user-mark-wrap"><svg class="user-mark-svg" viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="9.2" r="3.4" stroke="currentColor" stroke-width="1.6"/><path d="M5.6 19.2c1.2-3.2 3.6-4.7 6.4-4.7s5.2 1.5 6.4 4.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="18.2" cy="6.2" r="1.7" fill="var(--accent)"/></svg></span>
       </button>
@@ -6059,9 +6165,22 @@ if(document.readyState==='loading'){
     </div>
     <div class="mob-topbar-right">
       <span class="mob-topbar-greeting" id="mob-greeting"></span>
+      <button type="button" class="mob-notif-btn" id="btn-notif-mob" onclick="toggleTopPopover('notif')" aria-label="Notifications" aria-expanded="false">
+        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span class="notif-badge-dot" id="notif-dot-mob" style="display:none" aria-hidden="true"></span>
+      </button>
       <span class="mob-sync-dot" title="Synced"></span>
     </div>
   </header>
+
+  <!-- Minimalist notifications popover (shared desktop + mobile) -->
+  <div class="topnav-popover notif-popover" id="pop-notif" role="region" aria-label="Notifications">
+    <div class="notif-pop-head">
+      <span class="notif-pop-title">Notifications</span>
+      <button type="button" class="notif-perm-link notif-toggle-btn" onclick="requestNotifPermission()">Enable notifications</button>
+    </div>
+    <div id="notif-pop-body" class="notif-pop-body"></div>
+  </div>
 
 <div id="live-session-bar" class="live-session-bar" role="status" aria-live="polite"></div>
 
@@ -6318,18 +6437,25 @@ if(document.readyState==='loading'){
         
       </div>
 
-      <!-- PRE-SESSION: subject picker + start -->
+      <!-- PRE-SESSION: subject picker + optional pre-session task selector + start -->
       <div id="session-setup-wrap">
         <div class="session-setup-row">
-          <div style="flex:1;min-width:180px">
-            <div class="session-field-label">Subject</div>
+          <div class="session-subj-field">
+            <label class="session-field-label" for="session-subj-select">Subject</label>
             <select id="session-subj-select" onchange="onSessionSubjChange()" style="width:100%">
               <option value="">Choose subject</option>
             </select>
           </div>
-          <button class="session-start-btn" id="session-start-btn" onclick="startSession()"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Start</span></button>
+          <button type="button" class="session-start-btn" id="session-start-btn" onclick="startSession()"><svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>Start</span></button>
         </div>
-        <div class="session-idle-hint">Select tasks inside a subject on Overview to link them to a session, or start an open session above.</div>
+        <div id="session-items-wrap" class="session-prepick-wrap" style="display:none">
+          <div class="session-prepick-head">
+            <span class="session-field-label" style="margin:0">Focus tasks <span class="session-optional">(optional)</span></span>
+            <span class="ft-count" id="session-items-count">0 selected</span>
+          </div>
+          <div id="session-items-list" class="session-prepick-list"></div>
+        </div>
+        <div class="session-idle-hint">Choose a subject and optionally pick tasks to focus on before starting.</div>
       </div>
 
       <!-- RUNNING: focus list + Complete / Discard -->
@@ -6558,16 +6684,14 @@ if(document.readyState==='loading'){
 <div id="hm-tooltip"></div>
 
 
-<!-- ── INLINE SERVICE WORKER ── -->
+<!-- ── SERVICE WORKER (/sw.js — real HTTPS origin required on mobile) ── -->
 <script>
 (function(){
-  const swCode = `const CACHE='study-diary-v16';self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('push',e=>{  const d=e.data?e.data.json():{};  e.waitUntil(self.registration.showNotification(d.title||'Study Diary',{    body:d.body||'',icon:'./icons/icon-192.png'  }));});self.addEventListener('notificationclick',e=>{  e.notification.close();  e.waitUntil(clients.openWindow('./'));});`;
-  const blob = new Blob([swCode], {type:'application/javascript'});
-  const url = URL.createObjectURL(blob);
   if('serviceWorker' in navigator){
-    navigator.serviceWorker.register(url,{scope:'./'}).then(reg=>{
+    navigator.serviceWorker.register('./sw.js',{scope:'./'}).then(reg=>{
       console.log('SW registered',reg.scope);
       if(typeof swReg !== 'undefined') swReg = reg;
+      window._swReg = reg;
     }).catch(e=>console.warn('SW failed:',e));
   }
 })();

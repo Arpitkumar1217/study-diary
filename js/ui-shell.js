@@ -162,25 +162,31 @@
 
 (function(){
   window.closeTopPopovers = function(){
-    ['subjects','account'].forEach(k => {
+    ['subjects','account','notif'].forEach(k => {
       document.getElementById('pop-' + k)?.classList.remove('open');
       const btn = document.getElementById('btn-' + k + '-pop');
       if (btn) { btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); }
     });
+    const mobBtn = document.getElementById('btn-notif-mob');
+    if (mobBtn) { mobBtn.classList.remove('open'); mobBtn.setAttribute('aria-expanded', 'false'); }
   };
   window.toggleTopPopover = function(name){
     const pop = document.getElementById('pop-' + name);
     const btn = document.getElementById('btn-' + name + '-pop');
+    const mobBtn = name === 'notif' ? document.getElementById('btn-notif-mob') : null;
     if (!pop) return;
     const willOpen = !pop.classList.contains('open');
     window.closeTopPopovers();
     if (willOpen) {
+      if (name === 'notif' && typeof window.renderNotifications === 'function') window.renderNotifications();
       pop.classList.add('open');
+      if (name === 'notif') { const b = document.getElementById('notif-pop-body'); if (b) b.scrollTop = 0; }
       if (btn) { btn.classList.add('open'); btn.setAttribute('aria-expanded', 'true'); }
+      if (mobBtn) { mobBtn.classList.add('open'); mobBtn.setAttribute('aria-expanded', 'true'); }
     }
   };
   document.addEventListener('click', e => {
-    if (!e.target.closest('.topnav-actions')) window.closeTopPopovers();
+    if (!e.target.closest('.topnav-actions') && !e.target.closest('#pop-notif') && !e.target.closest('#btn-notif-mob')) window.closeTopPopovers();
     if (!e.target.closest('.subj-menu-wrap')) {
       document.querySelectorAll('.subj-corner-menu.open').forEach(m => m.classList.remove('open'));
       document.querySelectorAll('.subj-menu-btn[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
